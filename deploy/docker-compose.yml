@@ -1,0 +1,42 @@
+# erivator on Docker / Synology Container Manager.
+# Container Manager: Project > Create > "Create docker-compose.yml" and paste this file.
+# Everywhere else:   docker compose -f deploy/docker-compose.yml up -d
+# Then open http://<server address>:8080/docs to try it. See docs/SYNOLOGY.md.
+
+services:
+  erivator:
+    image: ghcr.io/yunjinjo/erivator:latest
+    container_name: erivator
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # Set a long random key before the port is reachable from outside your home
+      # network. Clients then send it in the X-API-Key header.
+      ERIVATOR_API_KEY: ""
+      # Images processed at the same time. Keep 1 on a NAS: each one needs its own memory.
+      ERIVATOR_WORKERS: "1"
+      # CPU threads per image. 0 = all cores; lower it to leave room for other services.
+      ERIVATOR_THREADS: "0"
+      # Largest result in megapixels. Results take about 5-6 MB of memory per MP on top of
+      # the model (0.5 GB for general-x4, 1.6 GB for the others), so 150 MP keeps the
+      # largest model under the 3g cap below. 200 fits if you only use general-x4.
+      ERIVATOR_MAX_OUTPUT_MP: "150"
+      # Finished results are deleted after this many hours.
+      ERIVATOR_RESULT_TTL_HOURS: "24"
+      # Offer only some models, e.g. on a NAS with 2 GB of memory:
+      # ERIVATOR_ENABLED_MODELS: "general-x4"
+    volumes:
+      - erivator-data:/data
+    # Memory cap so one large job cannot take the NAS's memory. 3g suits a 4 GB NAS such
+    # as the DS925+: the largest model with a 150 MP result needs about 2.5 GB, and DSM
+    # keeps about 1 GB. A job that pushes past the cap stops the container; it is retried
+    # after the restart and failed after 3 tries. Raise this (and the MP limit) if you add
+    # memory.
+    mem_limit: 3g
+    # On stop, the current tile finishes and the job goes back to the queue. Large models
+    # can take about a minute per tile on a NAS CPU, so wait that long before killing it.
+    stop_grace_period: 90s
+
+volumes:
+  erivator-data:

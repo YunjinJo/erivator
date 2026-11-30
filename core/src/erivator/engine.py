@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import numpy as np
@@ -127,6 +127,30 @@ class Upscaler:
         input pixels (``0`` runs the whole image at once) and ``tile_pad`` the context
         around each tile; ``None`` uses the model's defaults.
         """
+        h, w = image.shape[:2]
+        s = self.scale
+        out = np.empty((h * s, w * s, 3), np.uint8)
+        for y, x, block in self.upscale_tiles(
+            image, tile=tile, tile_pad=tile_pad, progress=progress
+        ):
+            out[y : y + block.shape[0], x : x + block.shape[1]] = block
+        return out
+
+    def upscale_tiles(
+        self,
+        image: np.ndarray,
+        *,
+        tile: int | None = None,
+        tile_pad: int | None = None,
+        progress: TileProgress | None = None,
+    ) -> Iterator[tuple[int, int, np.ndarray]]:
+        """Like :meth:`upscale`, but yield each finished tile as ``(y, x, block)``.
+
+        ``block`` is uint8 RGB to be placed at output row ``y`` and column ``x``. Callers
+        can write the tiles straight into their own output (a Pillow image, a file)
+        instead of holding a second full-size array. ``progress`` is called after each
+        tile has been taken.
+        """
         if image.ndim not in (2, 3) or (image.ndim == 3 and image.shape[2] != 3):
             raise ValueError(f"expected an (H, W, 3) or (H, W) array, got shape {image.shape}")
         if tile is None:
@@ -138,7 +162,6 @@ class Upscaler:
 
         h, w = image.shape[:2]
         s = self.scale
-        out = np.empty((h * s, w * s, 3), np.uint8)
         rows, cols = _spans(h, tile), _spans(w, tile)
         total, done = len(rows) * len(cols), 0
         m = self.multiple_of
@@ -149,11 +172,10 @@ class Upscaler:
                 result = self._forward(_to_float(image[cy0:cy1, cx0:cx1]))
                 oy, ox = (y0 - cy0) * s, (x0 - cx0) * s
                 piece = result[oy : oy + (y1 - y0) * s, ox : ox + (x1 - x0) * s]
-                out[y0 * s : y1 * s, x0 * s : x1 * s] = _to_uint8(piece)
+                yield y0 * s, x0 * s, _to_uint8(piece)
                 done += 1
                 if progress:
                     progress(done, total)
-        return out
 
 
 def _spans(length: int, tile: int) -> list[tuple[int, int]]:

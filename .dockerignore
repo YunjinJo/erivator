@@ -1,0 +1,10 @@
+.git
+.github
+.venv
+.ruff_cache
+**/__pycache__
+**/.pytest_cache
+**/*.onnx
+**/*.pth
+docs
+out

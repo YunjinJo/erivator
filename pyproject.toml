@@ -1,10 +1,11 @@
 # uv workspace root. Each component (core, later server) is its own package.
 
 [tool.uv.workspace]
-members = ["core"]
+members = ["core", "server"]
 
 [tool.uv.sources]
 erivator-core = { workspace = true }
+erivator-server = { workspace = true }
 # Use the CPU-only PyTorch build everywhere. Without this, Linux pulls the CUDA build (several GB).
 torch = { index = "pytorch-cpu" }
 
@@ -16,6 +17,8 @@ explicit = true
 [dependency-groups]
 dev = [
     "erivator-core[convert]",
+    "erivator-server",
+    "httpx2>=2.16",  # what Starlette's TestClient wants
     "pytest>=8",
     "ruff>=0.8",
 ]
@@ -27,8 +30,16 @@ target-version = "py311"
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI declares parameters with calls in defaults by design.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.File", "fastapi.Form", "fastapi.Query"]
+
 [tool.ruff.lint.isort]
-known-first-party = ["erivator"]
+known-first-party = ["erivator", "erivator_server"]
 
 [tool.pytest.ini_options]
-testpaths = ["core/tests"]
+testpaths = ["core/tests", "server/tests"]
+# Both test folders have a conftest.py; importlib mode keeps them from clashing.
+addopts = ["--import-mode=importlib"]
+# Lets tests import helper modules that sit next to them (gray_icc.py, server_helpers.py).
+pythonpath = ["core/tests", "server/tests"]

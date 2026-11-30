@@ -14,11 +14,13 @@ from pathlib import Path
 from typing import BinaryIO
 
 import numpy as np
-from PIL import Image, ImageCms, ImageOps
+from PIL import Image, ImageCms, ImageColor, ImageOps
 
 FORMATS = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
-_WEBP_MAX_SIDE = 16383
-_JPEG_MAX_SIDE = 65535
+# Largest width or height each encoder accepts (libjpeg stops at 65500, not 65535).
+MAX_SIDE = {"JPEG": 65500, "WEBP": 16383}
+_WEBP_MAX_SIDE = MAX_SIDE["WEBP"]
+_JPEG_MAX_SIDE = MAX_SIDE["JPEG"]
 # Converting from these color spaces to RGB makes the original ICC profile wrong.
 _DROP_ICC_MODES = {"CMYK", "LAB", "HSV"}
 _HIGH_DEPTH_MODES = {"I;16", "I;16L", "I;16B", "I;16N", "I", "F"}
@@ -199,9 +201,11 @@ def _gray_to_rgb(image: Image.Image, icc_profile: bytes | None) -> tuple[Image.I
 
 
 def _flatten(image: Image.Image) -> Image.Image:
+    """Composite onto white: paint white through the inverted alpha, in place on one copy
+    (no separate background image)."""
     base_mode = "RGB" if image.mode == "RGBA" else "L"
-    # A bare 255 means (255, 0, 0) in RGB mode, so spell out white per mode.
-    white = (255, 255, 255) if base_mode == "RGB" else 255
-    background = Image.new(base_mode, image.size, white)
-    background.paste(image.convert(base_mode), mask=image.getchannel("A"))
-    return background
+    flat = image.convert(base_mode)
+    # getcolor gives (255, 255, 255) for RGB; a bare 255 would mean red there.
+    white = ImageColor.getcolor("white", base_mode)
+    flat.paste(white, (0, 0, *image.size), ImageOps.invert(image.getchannel("A")))
+    return flat
