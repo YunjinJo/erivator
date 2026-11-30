@@ -15,36 +15,36 @@ from __future__ import annotations
 
 import hmac
 import logging
+import os
 import secrets
 import shutil
 import threading
 import time
 from collections.abc import Callable
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import APIKeyHeader
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel
 
-from erivator.imageio import FORMATS, normalize_format
+from erivator.imageio import FORMATS, MAX_SIDE, normalize_format
 from erivator.models import MODELS, ModelSpec, is_installed
 from erivator.pipeline import output_size
 
 from . import __version__
 from .config import Settings
-from .store import ACTIVE, DONE, QUEUED, Job, JobStore
+from .store import ACTIVE, DONE, QUEUED, RUNNING, Job, JobStore
 from .worker import JobRunner, Workspace
 
 log = logging.getLogger("erivator_server")
 
 MEDIA_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 MAX_SCALE = 16.0
-_WEBP_MAX_SIDE = 16383
-_JPEG_MAX_SIDE = 65535
 # Room for multipart headers and form fields on top of the file itself.
 _FORM_OVERHEAD = 1024 * 1024
 
@@ -80,28 +80,97 @@ class JobInfo(BaseModel):
     result_url: str | None
 
 
-class UploadLimit:
-    """ASGI middleware: refuse a POST body to ``path`` once it passes ``limit`` bytes.
+def key_matches(given: bytes | None, expected: bytes) -> bool:
+    """Constant-time key comparison on bytes (``hmac.compare_digest`` on str rejects
+    non-ASCII text with a TypeError)."""
+    return given is not None and hmac.compare_digest(given, expected)
 
-    A Content-Length over the limit is refused before anything is read. Chunked uploads
-    have no length, so their bytes are counted as they arrive and the request fails with
-    413 as soon as the count passes the limit, instead of after the whole body has been
-    spooled to disk.
+
+class QueueFull(Exception):
+    pass
+
+
+class Admission:
+    """Keeps the active-job limit exact, counting uploads that are still arriving.
+
+    An upload reserves a place before its body is read. The reservation turns into the
+    queued job, or is given back, under the same lock as the check, so concurrent uploads
+    cannot all pass the check before any of them has been added, and uploads that would
+    be refused never reach the disk.
     """
 
-    def __init__(self, app, *, path: str, limit: int, label: str) -> None:
-        self.app, self.path, self.limit = app, path, limit
-        self.detail = f"upload is larger than {label}"
+    def __init__(self, limit: int, count_active: Callable[[], int]) -> None:
+        self._limit = limit
+        self._count_active = count_active
+        self._pending = 0
+        self._lock = threading.Lock()
+
+    def reserve(self) -> Reservation:
+        with self._lock:
+            if self._count_active() + self._pending >= self._limit:
+                raise QueueFull
+            self._pending += 1
+        return Reservation(self)
+
+
+class Reservation:
+    def __init__(self, admission: Admission) -> None:
+        self._admission = admission
+        self._open = True
+
+    def admit(self, add: Callable[[], None]) -> None:
+        """Run ``add`` (which queues the job) and hand the place over to it."""
+        with self._admission._lock:
+            if not self._open:
+                raise RuntimeError("reservation already used")
+            add()
+            self._admission._pending -= 1
+            self._open = False
+
+    def release(self) -> None:
+        with self._admission._lock:
+            if self._open:
+                self._admission._pending -= 1
+                self._open = False
+
+
+class UploadGate:
+    """ASGI middleware for ``POST /api/jobs``: everything checkable before the body is read.
+
+    In order: the API key (401), a Content-Length over the limit (413), and a place in
+    the queue (429). Only then is the body read, with its bytes counted as they arrive so
+    a chunked upload without a length is cut off at the limit (413) instead of being
+    spooled to disk first. The queue place is handed to the endpoint through the request
+    state and given back when the request ends without queuing a job.
+    """
+
+    path = "/api/jobs"
+
+    def __init__(self, app, *, owner: FastAPI, settings: Settings) -> None:
+        self.app = app
+        self.owner = owner
+        self.limit = settings.max_upload_bytes + _FORM_OVERHEAD
+        self.key = settings.api_key.encode("utf-8") if settings.api_key else None
+        self.too_large = f"upload is larger than {settings.max_upload_mb:g} MB"
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != self.path:
             await self.app(scope, receive, send)
             return
-        for name, value in scope["headers"]:
-            if name == b"content-length" and value.isdigit() and int(value) > self.limit:
-                response = JSONResponse({"detail": self.detail}, status_code=413)
-                await response(scope, receive, send)
-                return
+        headers = dict(scope["headers"])
+        if self.key is not None and not key_matches(headers.get(b"x-api-key"), self.key):
+            await _reply(scope, receive, send, 401, "missing or wrong X-API-Key")
+            return
+        length = headers.get(b"content-length", b"")
+        if length.isdigit() and int(length) > self.limit:
+            await _reply(scope, receive, send, 413, self.too_large)
+            return
+        try:
+            reservation = self.owner.state.admission.reserve()
+        except QueueFull:
+            await _reply(scope, receive, send, 429, "the queue is full; try later")
+            return
+
         received = 0
 
         async def counting_receive():
@@ -111,51 +180,18 @@ class UploadLimit:
                 received += len(message.get("body", b""))
                 if received > self.limit:
                     # Raised inside the request's body parsing, so FastAPI answers with it.
-                    raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, self.detail)
+                    raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, self.too_large)
             return message
 
-        await self.app(scope, counting_receive, send)
-
-
-class QueueFull(Exception):
-    pass
-
-
-class Admission:
-    """Keeps the active-job limit exact while uploads are still being checked.
-
-    A request takes a slot before its upload is saved and probed. The slot turns into the
-    queued job, or is given back, under the same lock as the check, so concurrent uploads
-    cannot all pass the check before any of them has been added.
-    """
-
-    def __init__(self, limit: int, count_active: Callable[[], int]) -> None:
-        self._limit = limit
-        self._count_active = count_active
-        self._pending = 0
-        self._lock = threading.Lock()
-
-    @contextmanager
-    def slot(self):
-        with self._lock:
-            if self._count_active() + self._pending >= self._limit:
-                raise QueueFull
-            self._pending += 1
-        admitted = False
-
-        def admit(add: Callable[[], None]) -> None:
-            nonlocal admitted
-            with self._lock:
-                add()
-                self._pending -= 1
-                admitted = True
-
+        scope.setdefault("state", {})["reservation"] = reservation
         try:
-            yield admit
+            await self.app(scope, counting_receive, send)
         finally:
-            if not admitted:
-                with self._lock:
-                    self._pending -= 1
+            reservation.release()
+
+
+async def _reply(scope, receive, send, code: int, detail: str) -> None:
+    await JSONResponse({"detail": detail}, status_code=code)(scope, receive, send)
 
 
 def _time(value: float | None) -> datetime | None:
@@ -200,9 +236,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+    expected_key = settings.api_key.encode("utf-8") if settings.api_key else None
 
     def require_key(key: str | None = Depends(key_header)) -> None:
-        if settings.api_key and not (key and hmac.compare_digest(key, settings.api_key)):
+        # Starlette decodes header bytes as Latin-1, so encoding back gives the raw bytes.
+        given = key.encode("latin-1") if key else None
+        if expected_key is not None and not key_matches(given, expected_key):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing or wrong X-API-Key")
 
     def available_models() -> list[ModelSpec]:
@@ -248,12 +287,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "no such job")
         return job
 
-    app.add_middleware(
-        UploadLimit,
-        path="/api/jobs",
-        limit=settings.max_upload_bytes + _FORM_OVERHEAD,
-        label=f"{settings.max_upload_mb:g} MB",
-    )
+    app.add_middleware(UploadGate, owner=app, settings=settings)
 
     @app.get("/", include_in_schema=False)
     def root() -> RedirectResponse:
@@ -291,7 +325,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         jobs: JobStore = request.app.state.store
         workspace: Workspace = request.app.state.workspace
         runner: JobRunner = request.app.state.runner
-        admission: Admission = request.app.state.admission
+        # Taken by UploadGate before the body was read; given back there if unused.
+        reservation: Reservation = request.state.reservation
 
         model = model or settings.default_model
         if model not in {spec.name for spec in available_models()}:
@@ -302,18 +337,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             out_format = normalize_format(format) if format else None
         except ValueError as e:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from None
+        job = _prepare_job(file, workspace, model, scale, out_format, quality)
         try:
-            with admission.slot() as admit:
-                job = _prepare_job(file, workspace, model, scale, out_format, quality)
-                try:
-                    admit(lambda: jobs.add(job))
-                except BaseException:
-                    workspace.remove(job)
-                    raise
-        except QueueFull:
-            raise HTTPException(
-                status.HTTP_429_TOO_MANY_REQUESTS, "the queue is full; try later"
-            ) from None
+            reservation.admit(lambda: jobs.add(job))
+        except BaseException:
+            workspace.remove(job)
+            raise
         runner.notify()
         return job_info(job, jobs)
 
@@ -350,7 +379,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             out_format = out_format or (
                 source_format if source_format in FORMATS.values() else "PNG"
             )
-            side_limit = {"WEBP": _WEBP_MAX_SIDE, "JPEG": _JPEG_MAX_SIDE}.get(out_format)
+            side_limit = MAX_SIDE.get(out_format)
             if side_limit and max(out_w, out_h) > side_limit:
                 raise HTTPException(
                     status.HTTP_400_BAD_REQUEST,
@@ -382,17 +411,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get(
         "/api/jobs/{job_id}/result",
         dependencies=[Depends(require_key)],
-        response_class=FileResponse,
+        response_class=StreamingResponse,
         responses={200: {"content": {t: {} for t in MEDIA_TYPES.values()}}},
     )
     def read_result(request: Request, job_id: str, jobs: JobStore = Depends(store)):
         job = get_job(job_id, jobs)
         if job.status != DONE:
             raise HTTPException(status.HTTP_409_CONFLICT, f"job is {job.status}, not done")
-        path = request.app.state.workspace.result(job)
-        if not path.is_file():
-            raise HTTPException(status.HTTP_410_GONE, "the result file is gone")
-        return FileResponse(path, media_type=MEDIA_TYPES[job.format], filename=result_filename(job))
+        # Open the file here rather than letting the response open it later: once open, a
+        # delete or expiry happening at the same moment cannot break the download.
+        try:
+            handle = request.app.state.workspace.result(job).open("rb")
+        except FileNotFoundError:
+            raise HTTPException(status.HTTP_410_GONE, "the result file is gone") from None
+        size = os.fstat(handle.fileno()).st_size
+        return StreamingResponse(
+            _read_chunks(handle),
+            media_type=MEDIA_TYPES[job.format],
+            headers={
+                "Content-Length": str(size),
+                "Content-Disposition": _attachment(result_filename(job)),
+            },
+        )
 
     @app.delete(
         "/api/jobs/{job_id}",
@@ -404,9 +444,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if job.status in ACTIVE:
             request.app.state.runner.cancel(job.id)
         jobs.delete(job.id)
-        request.app.state.workspace.remove(job)
+        if job.status != RUNNING:
+            # A running job's worker may hold its files open (Windows cannot delete open
+            # files); it removes them itself once it sees the job is gone. Anything left
+            # behind by a race is picked up later as an orphan.
+            request.app.state.workspace.remove(job)
 
     return app
+
+
+def _attachment(filename: str) -> str:
+    """Content-Disposition for a download, with RFC 5987 encoding for non-ASCII names."""
+    quoted = quote(filename)
+    if quoted == filename:
+        return f'attachment; filename="{filename}"'
+    return f"attachment; filename*=utf-8''{quoted}"
+
+
+def _read_chunks(handle, size: int = 1024 * 1024):
+    with handle:
+        while chunk := handle.read(size):
+            yield chunk
 
 
 def _probe(path, settings: Settings) -> tuple[int, int, str | None]:

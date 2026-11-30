@@ -38,9 +38,20 @@ class Workspace:
     def result(self, job: Job) -> Path:
         return self.results / f"{job.id}.{EXTENSIONS[job.format]}"
 
-    def remove(self, job: Job) -> None:
-        for path in (self.upload(job.id), self.result(job)):
-            path.unlink(missing_ok=True)
+    def remove(self, job: Job) -> bool:
+        """Delete a job's files. False if one could not be deleted yet (on Windows, while a
+        download or the worker still has it open); cleanup removes it later as an orphan."""
+        removed = [_unlink(path) for path in (self.upload(job.id), self.result(job))]
+        return all(removed)
+
+
+def _unlink(path: Path) -> bool:
+    try:
+        path.unlink(missing_ok=True)
+        return True
+    except OSError as e:
+        log.warning("could not delete %s yet: %s", path.name, e)
+        return False
 
 
 class _Cancelled(Exception):
@@ -160,11 +171,11 @@ class JobRunner:
             if self.store.finish(job.id, DONE):
                 log.info("job %s done in %.1fs", job.id, time.perf_counter() - started)
             else:  # deleted while it was running
-                dest.unlink(missing_ok=True)
+                _unlink(dest)
         finally:
-            partial.unlink(missing_ok=True)
+            _unlink(partial)
             if not shutting_down:
-                upload.unlink(missing_ok=True)
+                _unlink(upload)
             self._cancelled.discard(job.id)
 
     def _cleanup_loop(self) -> None:
@@ -188,6 +199,12 @@ class JobRunner:
         for folder in (self.workspace.uploads, self.workspace.results):
             for path in folder.iterdir():
                 job_id = path.name.split(".", 1)[0]
-                if job_id not in known and path.stat().st_mtime < now - _ORPHAN_AGE:
-                    path.unlink(missing_ok=True)
+                if job_id in known:
+                    continue
+                try:
+                    old = path.stat().st_mtime < now - _ORPHAN_AGE
+                except FileNotFoundError:
+                    continue
+                if old:
+                    _unlink(path)
         return len(expired)

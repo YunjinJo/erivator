@@ -9,7 +9,8 @@ from PIL import Image
 from server_helpers import image_bytes, submit, wait_for
 
 from erivator_server import app as app_module
-from erivator_server.app import Admission, QueueFull, create_app
+from erivator_server import worker
+from erivator_server.app import Admission, QueueFull
 
 
 def test_health_needs_no_key(make_client):
@@ -121,12 +122,14 @@ def test_chunked_upload_without_length_is_cut_off(make_client, tmp_path):
     assert list((tmp_path / "data" / "uploads").iterdir()) == []
 
 
-def test_chunked_upload_is_refused_while_streaming(make_settings):
-    # Drive the ASGI app directly: the test client buffers the whole body first, which
-    # would hide whether the server stops reading early.
-    app = create_app(make_settings(max_upload_mb=0.001))
+def stream_upload(client, headers=(), chunks: int = 64) -> tuple[int, int]:
+    """POST a 4 MB chunked upload straight into the ASGI app; returns (status, chunks read).
+
+    The test client buffers the whole body before calling the app, which would hide
+    whether the server stops reading early, so this drives the app directly. ``client``
+    must be entered, so the app's startup has run.
+    """
     head = b'--x\r\nContent-Disposition: form-data; name="file"; filename="a.png"\r\n\r\n'
-    chunks = 64  # 4 MB after the header
     read = 0
     messages = []
 
@@ -149,14 +152,26 @@ def test_chunked_upload_is_refused_while_streaming(make_settings):
         "raw_path": b"/api/jobs",
         "query_string": b"",
         "root_path": "",
-        "headers": [(b"content-type", b"multipart/form-data; boundary=x")],
+        "headers": [(b"content-type", b"multipart/form-data; boundary=x"), *headers],
         "client": ("127.0.0.1", 1),
         "server": ("127.0.0.1", 80),
     }
-    asyncio.run(app(scope, receive, send))
+    asyncio.run(client.app(scope, receive, send))
     start = next(m for m in messages if m["type"] == "http.response.start")
-    assert start["status"] == 413
+    return start["status"], read
+
+
+def test_chunked_upload_is_refused_while_streaming(make_client):
+    status, read = stream_upload(make_client(max_upload_mb=0.001))
+    assert status == 413
     assert read < 20  # stopped a little past the 1 MB limit, not after all 4 MB
+
+
+def test_refused_uploads_are_not_read_at_all(make_client):
+    # Wrong key, or a full queue: answered before a single body byte is read.
+    assert stream_upload(make_client(api_key="secret")) == (401, 0)
+    assert stream_upload(make_client(api_key="secret"), [(b"x-api-key", b"nope")]) == (401, 0)
+    assert stream_upload(make_client(max_queue=0)) == (429, 0)
 
 
 def test_queue_limit_holds_for_concurrent_uploads(make_client, monkeypatch):
@@ -179,16 +194,69 @@ def test_queue_limit_holds_for_concurrent_uploads(make_client, monkeypatch):
     assert (codes["first"].status_code, codes["second"].status_code) == (202, 429)
 
 
-def test_admission_slots_are_given_back():
+def test_admission_reservations():
     active = [0]
     admission = Admission(1, lambda: active[0])
-    with admission.slot():
-        with pytest.raises(QueueFull), admission.slot():
-            pass
-    with admission.slot() as admit:  # the refused attempt above did not keep a slot
-        admit(lambda: active.__setitem__(0, 1))
-    with pytest.raises(QueueFull), admission.slot():
-        pass
+    first = admission.reserve()
+    with pytest.raises(QueueFull):
+        admission.reserve()
+    first.release()
+    first.release()  # releasing twice gives back only one place
+    second = admission.reserve()
+    second.admit(lambda: active.__setitem__(0, 1))  # the place is now the queued job
+    second.release()  # no effect after admit
+    with pytest.raises(QueueFull):
+        admission.reserve()
+    active[0] = 0
+    admission.reserve()
+
+
+def test_jpeg_side_limit_is_the_encoders(client):
+    # 16376 px at 4x is 65504: under 65535 but over libjpeg's real 65500 limit.
+    response = submit(client, image_bytes((16376, 1)), format="jpeg")
+    assert response.status_code == 400 and "65500" in response.json()["detail"]
+    assert submit(client, image_bytes((16375, 1)), format="jpeg").status_code == 202
+
+
+def test_missing_result_file_is_gone_not_an_error(client, tmp_path):
+    job = submit(client, image_bytes()).json()
+    wait_for(client, job["id"])
+    for path in (tmp_path / "data" / "results").iterdir():
+        path.unlink()
+    assert client.get(f"/api/jobs/{job['id']}/result").status_code == 410
+
+
+def test_non_ascii_api_key(make_client):
+    key = "비밀-키"
+    client = make_client(api_key=key)
+    assert client.get("/api/models", headers={"X-API-Key": key.encode()}).status_code == 200
+    assert client.get("/api/models", headers={"X-API-Key": "다른".encode()}).status_code == 401
+    assert submit(client, image_bytes(), headers={"X-API-Key": key.encode()}).status_code == 202
+    ascii_client = make_client(api_key="secret")
+    response = ascii_client.get("/api/models", headers={"X-API-Key": key.encode()})
+    assert response.status_code == 401
+
+
+def test_deleting_a_running_job(client, tmp_path, monkeypatch):
+    saving, release = threading.Event(), threading.Event()
+    real_save = worker.save_image
+
+    def slow_save(*args, **kwargs):
+        saving.set()
+        release.wait(10)
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "save_image", slow_save)
+    job = submit(client, image_bytes()).json()
+    assert saving.wait(10)
+    assert client.delete(f"/api/jobs/{job['id']}").status_code == 204
+    release.set()
+    data = tmp_path / "data"
+    deadline = time.monotonic() + 10
+    while any(list((data / d).iterdir()) for d in ("uploads", "results")):
+        assert time.monotonic() < deadline, "worker left files behind"
+        time.sleep(0.05)
+    assert client.get(f"/api/jobs/{job['id']}").status_code == 404
 
 
 def test_webp_side_limit_is_checked_up_front(client):

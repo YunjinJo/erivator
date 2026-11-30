@@ -17,8 +17,10 @@ import numpy as np
 from PIL import Image, ImageCms, ImageOps
 
 FORMATS = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
-_WEBP_MAX_SIDE = 16383
-_JPEG_MAX_SIDE = 65535
+# Largest width or height each encoder accepts (libjpeg stops at 65500, not 65535).
+MAX_SIDE = {"JPEG": 65500, "WEBP": 16383}
+_WEBP_MAX_SIDE = MAX_SIDE["WEBP"]
+_JPEG_MAX_SIDE = MAX_SIDE["JPEG"]
 # Converting from these color spaces to RGB makes the original ICC profile wrong.
 _DROP_ICC_MODES = {"CMYK", "LAB", "HSV"}
 _HIGH_DEPTH_MODES = {"I;16", "I;16L", "I;16B", "I;16N", "I", "F"}

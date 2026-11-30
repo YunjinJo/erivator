@@ -173,6 +173,30 @@ def test_shutdown_puts_the_job_back_in_the_queue(make_settings):
     assert workspace.upload("a").exists()
 
 
+def test_files_that_cannot_be_deleted_yet_do_not_raise(make_settings, monkeypatch):
+    _, store, workspace, runner = setup(make_settings)
+    job = make_job("a", 1.0, status=DONE, finished_at=1.0)
+    store.add(job)
+    workspace.upload("a").write_bytes(b"x")
+    workspace.result(job).write_bytes(b"x")
+    real_unlink = type(workspace.root).unlink
+
+    def locked(path, missing_ok=False):
+        if path.name.startswith("a"):
+            raise PermissionError("in use")  # what Windows says about an open file
+        return real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(type(workspace.root), "unlink", locked)
+    assert workspace.remove(job) is False
+    assert runner.cleanup(now=time.time()) == 1  # expired; its files are left for later
+    monkeypatch.undo()
+    assert workspace.result(job).exists()
+    os.utime(workspace.result(job), (0, 0))
+    os.utime(workspace.upload("a"), (0, 0))
+    runner.cleanup(now=time.time())
+    assert list(workspace.results.iterdir()) == [] and list(workspace.uploads.iterdir()) == []
+
+
 def test_cleanup_removes_expired_jobs_and_orphans(make_settings):
     _, store, workspace, runner = setup(make_settings, result_ttl_hours=1)
     now = time.time()
