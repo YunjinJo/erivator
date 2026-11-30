@@ -1,0 +1,34 @@
+# uv workspace root. Each component (core, later server) is its own package.
+
+[tool.uv.workspace]
+members = ["core"]
+
+[tool.uv.sources]
+erivator-core = { workspace = true }
+# Use the CPU-only PyTorch build everywhere. Without this, Linux pulls the CUDA build (several GB).
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[dependency-groups]
+dev = [
+    "erivator-core[convert]",
+    "pytest>=8",
+    "ruff>=0.8",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["erivator"]
+
+[tool.pytest.ini_options]
+testpaths = ["core/tests"]
