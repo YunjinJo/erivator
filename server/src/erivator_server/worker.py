@@ -64,9 +64,11 @@ class JobRunner:
         self._threads: list[threading.Thread] = []
 
     def start(self) -> None:
-        requeued = self.store.requeue_running()
+        requeued, failed = self.store.requeue_running()
         if requeued:
             log.info("requeued %d job(s) interrupted by a restart", requeued)
+        if failed:
+            log.warning("failed %d job(s) that kept stopping the server", failed)
         for i in range(self.settings.workers):
             self._threads.append(
                 threading.Thread(target=self._work, name=f"erivator-worker-{i}", daemon=True)
@@ -77,14 +79,20 @@ class JobRunner:
         for thread in self._threads:
             thread.start()
 
-    def stop(self, timeout: float = 10.0) -> None:
-        """Stop after the current tile. Interrupted jobs stay running and are requeued on
-        the next start."""
+    def stop(self) -> None:
+        """Stop the workers and wait for them.
+
+        A running job stops at the end of its current tile and goes back to the queue; one
+        already past its last tile finishes saving. Waiting matters: the caller closes the
+        store next, and a worker still running then would lose its job. If the process is
+        killed before this returns, the job stays marked running and is requeued on the
+        next start.
+        """
         self._stop.set()
         with self._wake:
             self._wake.notify_all()
         for thread in self._threads:
-            thread.join(timeout)
+            thread.join()
 
     def notify(self) -> None:
         with self._wake:
@@ -139,6 +147,7 @@ class JobRunner:
             partial.replace(dest)
         except _ShuttingDown:
             shutting_down = True
+            self.store.unclaim(job.id)
         except _Cancelled:
             self.store.finish(job.id, CANCELLED)
         except (ImageTooLarge, ValueError, OSError) as e:

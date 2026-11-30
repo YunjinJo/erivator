@@ -29,10 +29,18 @@ CREATE TABLE IF NOT EXISTS jobs (
     error TEXT,
     created_at REAL NOT NULL,
     started_at REAL,
-    finished_at REAL
+    finished_at REAL,
+    attempts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS jobs_status_created ON jobs (status, created_at);
 """
+
+# Columns added after the first release, created on databases that lack them.
+_ADDED_COLUMNS = {"attempts": "INTEGER NOT NULL DEFAULT 0"}
+
+# A job whose process died this many times while running it is failed instead of retried,
+# so an image that runs the server out of memory cannot restart it forever.
+MAX_ATTEMPTS = 3
 
 
 @dataclass
@@ -57,6 +65,8 @@ class Job:
     created_at: float = 0.0
     started_at: float | None = None
     finished_at: float | None = None
+    attempts: int = 0
+    """Times a worker started this job without stopping it cleanly."""
 
 
 _COLUMNS = [f.name for f in fields(Job)]
@@ -71,6 +81,10 @@ class JobStore:
         with self._lock:
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(_SCHEMA)
+            present = {row[1] for row in self._db.execute("PRAGMA table_info(jobs)")}
+            for column, definition in _ADDED_COLUMNS.items():
+                if column not in present:
+                    self._db.execute(f"ALTER TABLE jobs ADD COLUMN {column} {definition}")
 
     def close(self) -> None:
         with self._lock:
@@ -110,14 +124,25 @@ class JobStore:
             return row[0]
 
     def claim_next(self) -> Job | None:
-        """Move the oldest queued job to running and return it."""
+        """Move the oldest queued job to running, count the attempt, and return it."""
         with self._lock:
             return self._one(
-                "UPDATE jobs SET status = ?, started_at = ? WHERE id = ("
+                "UPDATE jobs SET status = ?, started_at = ?, attempts = attempts + 1 WHERE id = ("
                 "  SELECT id FROM jobs WHERE status = ? ORDER BY created_at LIMIT 1"
                 ") RETURNING *",
                 (RUNNING, time.time(), QUEUED),
             )
+
+    def unclaim(self, job_id: str) -> bool:
+        """Put a running job back in the queue after a clean stop; the attempt is not
+        counted."""
+        with self._lock:
+            cursor = self._db.execute(
+                "UPDATE jobs SET status = ?, started_at = NULL, tiles_done = 0, "
+                "attempts = MAX(attempts - 1, 0) WHERE id = ? AND status = ?",
+                (QUEUED, job_id, RUNNING),
+            )
+            return cursor.rowcount == 1
 
     def set_progress(self, job_id: str, done: int, total: int) -> None:
         with self._lock:
@@ -140,13 +165,31 @@ class JobStore:
         with self._lock:
             return self._db.execute("DELETE FROM jobs WHERE id = ?", (job_id,)).rowcount == 1
 
-    def requeue_running(self) -> int:
-        """After a restart, put jobs that were running back in the queue."""
+    def requeue_running(self, max_attempts: int = MAX_ATTEMPTS) -> tuple[int, int]:
+        """After a restart, put jobs that were running back in the queue.
+
+        Those still marked running were interrupted by the process dying. A job that has
+        died with the process ``max_attempts`` times is failed instead. Returns
+        (requeued, failed).
+        """
         with self._lock:
-            return self._db.execute(
+            failed = self._db.execute(
+                "UPDATE jobs SET status = ?, error = ?, finished_at = ? "
+                "WHERE status = ? AND attempts >= ?",
+                (
+                    FAILED,
+                    f"the server stopped {max_attempts} times while processing this image "
+                    "(it may have run out of memory); try a smaller image or model",
+                    time.time(),
+                    RUNNING,
+                    max_attempts,
+                ),
+            ).rowcount
+            requeued = self._db.execute(
                 "UPDATE jobs SET status = ?, started_at = NULL, tiles_done = 0 WHERE status = ?",
                 (QUEUED, RUNNING),
             ).rowcount
+            return requeued, failed
 
     def finished_before(self, timestamp: float) -> list[Job]:
         with self._lock:

@@ -17,8 +17,10 @@ import hmac
 import logging
 import secrets
 import shutil
+import threading
 import time
-from contextlib import asynccontextmanager
+from collections.abc import Callable
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 
@@ -78,6 +80,84 @@ class JobInfo(BaseModel):
     result_url: str | None
 
 
+class UploadLimit:
+    """ASGI middleware: refuse a POST body to ``path`` once it passes ``limit`` bytes.
+
+    A Content-Length over the limit is refused before anything is read. Chunked uploads
+    have no length, so their bytes are counted as they arrive and the request fails with
+    413 as soon as the count passes the limit, instead of after the whole body has been
+    spooled to disk.
+    """
+
+    def __init__(self, app, *, path: str, limit: int, label: str) -> None:
+        self.app, self.path, self.limit = app, path, limit
+        self.detail = f"upload is larger than {label}"
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != self.path:
+            await self.app(scope, receive, send)
+            return
+        for name, value in scope["headers"]:
+            if name == b"content-length" and value.isdigit() and int(value) > self.limit:
+                response = JSONResponse({"detail": self.detail}, status_code=413)
+                await response(scope, receive, send)
+                return
+        received = 0
+
+        async def counting_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.limit:
+                    # Raised inside the request's body parsing, so FastAPI answers with it.
+                    raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, self.detail)
+            return message
+
+        await self.app(scope, counting_receive, send)
+
+
+class QueueFull(Exception):
+    pass
+
+
+class Admission:
+    """Keeps the active-job limit exact while uploads are still being checked.
+
+    A request takes a slot before its upload is saved and probed. The slot turns into the
+    queued job, or is given back, under the same lock as the check, so concurrent uploads
+    cannot all pass the check before any of them has been added.
+    """
+
+    def __init__(self, limit: int, count_active: Callable[[], int]) -> None:
+        self._limit = limit
+        self._count_active = count_active
+        self._pending = 0
+        self._lock = threading.Lock()
+
+    @contextmanager
+    def slot(self):
+        with self._lock:
+            if self._count_active() + self._pending >= self._limit:
+                raise QueueFull
+            self._pending += 1
+        admitted = False
+
+        def admit(add: Callable[[], None]) -> None:
+            nonlocal admitted
+            with self._lock:
+                add()
+                self._pending -= 1
+                admitted = True
+
+        try:
+            yield admit
+        finally:
+            if not admitted:
+                with self._lock:
+                    self._pending -= 1
+
+
 def _time(value: float | None) -> datetime | None:
     return None if value is None else datetime.fromtimestamp(value, UTC)
 
@@ -101,6 +181,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = JobStore(settings.data_dir / "jobs.db")
         runner = JobRunner(settings, store, workspace)
         app.state.workspace, app.state.store, app.state.runner = workspace, store, runner
+        app.state.admission = Admission(settings.max_queue, store.count_active)
         offered = [spec.name for spec in available_models()]
         log.info("models offered: %s", ", ".join(offered) or "none (run models fetch)")
         if settings.default_model not in offered:
@@ -167,17 +248,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "no such job")
         return job
 
-    @app.middleware("http")
-    async def refuse_oversized_uploads(request: Request, call_next):
-        # Checked before the multipart body is read; the file size is checked again after.
-        if request.method == "POST" and request.url.path == "/api/jobs":
-            length = request.headers.get("content-length", "")
-            if length.isdigit() and int(length) > settings.max_upload_bytes + _FORM_OVERHEAD:
-                return JSONResponse(
-                    {"detail": f"upload is larger than {settings.max_upload_mb:g} MB"},
-                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                )
-        return await call_next(request)
+    app.add_middleware(
+        UploadLimit,
+        path="/api/jobs",
+        limit=settings.max_upload_bytes + _FORM_OVERHEAD,
+        label=f"{settings.max_upload_mb:g} MB",
+    )
 
     @app.get("/", include_in_schema=False)
     def root() -> RedirectResponse:
@@ -215,6 +291,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         jobs: JobStore = request.app.state.store
         workspace: Workspace = request.app.state.workspace
         runner: JobRunner = request.app.state.runner
+        admission: Admission = request.app.state.admission
 
         model = model or settings.default_model
         if model not in {spec.name for spec in available_models()}:
@@ -225,9 +302,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             out_format = normalize_format(format) if format else None
         except ValueError as e:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from None
-        if jobs.count_active() >= settings.max_queue:
-            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "the queue is full; try later")
+        try:
+            with admission.slot() as admit:
+                job = _prepare_job(file, workspace, model, scale, out_format, quality)
+                try:
+                    admit(lambda: jobs.add(job))
+                except BaseException:
+                    workspace.remove(job)
+                    raise
+        except QueueFull:
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS, "the queue is full; try later"
+            ) from None
+        runner.notify()
+        return job_info(job, jobs)
 
+    def _prepare_job(
+        file: UploadFile,
+        workspace: Workspace,
+        model: str,
+        scale: float | None,
+        out_format: str | None,
+        quality: int,
+    ) -> Job:
+        """Save the upload and check it against the limits; the file is removed on refusal."""
         job_id = secrets.token_urlsafe(16)
         upload = workspace.upload(job_id)
         try:
@@ -259,7 +357,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     f"{out_format} results can be at most {side_limit} pixels per side "
                     f"(this one would be {out_w}x{out_h}); choose png",
                 )
-            job = Job(
+            return Job(
                 id=job_id,
                 status=QUEUED,
                 model=model,
@@ -273,12 +371,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 out_height=out_h,
                 created_at=time.time(),
             )
-            jobs.add(job)
         except BaseException:
             upload.unlink(missing_ok=True)
             raise
-        runner.notify()
-        return job_info(job, jobs)
 
     @app.get("/api/jobs/{job_id}", dependencies=[Depends(require_key)])
     def read_job(job_id: str, jobs: JobStore = Depends(store)) -> JobInfo:

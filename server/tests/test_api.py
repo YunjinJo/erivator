@@ -1,8 +1,15 @@
+import asyncio
 import io
+import threading
+import time
 
 import numpy as np
+import pytest
 from PIL import Image
 from server_helpers import image_bytes, submit, wait_for
+
+from erivator_server import app as app_module
+from erivator_server.app import Admission, QueueFull, create_app
 
 
 def test_health_needs_no_key(make_client):
@@ -97,6 +104,91 @@ def test_upload_too_large_is_refused_before_reading(make_client):
         headers={"content-type": "multipart/form-data; boundary=x"},
     )
     assert response.status_code == 413
+
+
+def test_chunked_upload_without_length_is_cut_off(make_client, tmp_path):
+    client = make_client(max_upload_mb=0.001)  # 1 KB file, plus 1 MB for the form itself
+
+    def body():
+        yield b'--x\r\nContent-Disposition: form-data; name="file"; filename="a.png"\r\n\r\n'
+        for _ in range(64):  # 4 MB in 64 KB chunks, sent without a Content-Length
+            yield b"\0" * 65536
+
+    response = client.post(
+        "/api/jobs", content=body(), headers={"content-type": "multipart/form-data; boundary=x"}
+    )
+    assert response.status_code == 413
+    assert list((tmp_path / "data" / "uploads").iterdir()) == []
+
+
+def test_chunked_upload_is_refused_while_streaming(make_settings):
+    # Drive the ASGI app directly: the test client buffers the whole body first, which
+    # would hide whether the server stops reading early.
+    app = create_app(make_settings(max_upload_mb=0.001))
+    head = b'--x\r\nContent-Disposition: form-data; name="file"; filename="a.png"\r\n\r\n'
+    chunks = 64  # 4 MB after the header
+    read = 0
+    messages = []
+
+    async def receive():
+        nonlocal read
+        read += 1
+        body = head if read == 1 else b"\0" * 65536
+        return {"type": "http.request", "body": body, "more_body": read <= chunks}
+
+    async def send(message):
+        messages.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/jobs",
+        "raw_path": b"/api/jobs",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"content-type", b"multipart/form-data; boundary=x")],
+        "client": ("127.0.0.1", 1),
+        "server": ("127.0.0.1", 80),
+    }
+    asyncio.run(app(scope, receive, send))
+    start = next(m for m in messages if m["type"] == "http.response.start")
+    assert start["status"] == 413
+    assert read < 20  # stopped a little past the 1 MB limit, not after all 4 MB
+
+
+def test_queue_limit_holds_for_concurrent_uploads(make_client, monkeypatch):
+    client = make_client(max_queue=1)
+    real_probe = app_module._probe
+    probing = threading.Event()
+
+    def slow_probe(*args, **kwargs):
+        probing.set()
+        time.sleep(0.5)
+        return real_probe(*args, **kwargs)
+
+    monkeypatch.setattr(app_module, "_probe", slow_probe)
+    codes = {}
+    first = threading.Thread(target=lambda: codes.update(first=submit(client, image_bytes())))
+    first.start()
+    assert probing.wait(5)
+    codes["second"] = submit(client, image_bytes())  # the first is still being checked
+    first.join(10)
+    assert (codes["first"].status_code, codes["second"].status_code) == (202, 429)
+
+
+def test_admission_slots_are_given_back():
+    active = [0]
+    admission = Admission(1, lambda: active[0])
+    with admission.slot():
+        with pytest.raises(QueueFull), admission.slot():
+            pass
+    with admission.slot() as admit:  # the refused attempt above did not keep a slot
+        admit(lambda: active.__setitem__(0, 1))
+    with pytest.raises(QueueFull), admission.slot():
+        pass
 
 
 def test_webp_side_limit_is_checked_up_front(client):

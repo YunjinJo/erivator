@@ -1,11 +1,23 @@
-"""Job store and runner, without HTTP and without background threads."""
+"""Job store and runner, without HTTP."""
 
 import os
+import sqlite3
+import threading
 import time
 
 from server_helpers import image_bytes
 
-from erivator_server.store import CANCELLED, DONE, QUEUED, RUNNING, Job, JobStore
+from erivator_server import worker
+from erivator_server.store import (
+    CANCELLED,
+    DONE,
+    FAILED,
+    MAX_ATTEMPTS,
+    QUEUED,
+    RUNNING,
+    Job,
+    JobStore,
+)
 from erivator_server.worker import JobRunner, Workspace
 
 
@@ -55,8 +67,80 @@ def test_running_jobs_are_requeued_after_restart(make_settings):
     _, store, _, _ = setup(make_settings)
     store.add(make_job("a", 1.0))
     store.claim_next()
-    assert store.requeue_running() == 1
+    assert store.requeue_running() == (1, 0)
     assert store.get("a").status == QUEUED
+
+
+def test_job_that_keeps_killing_the_server_is_failed(make_settings):
+    _, store, _, _ = setup(make_settings)
+    store.add(make_job("a", 1.0))
+    for _ in range(MAX_ATTEMPTS - 1):  # the process dies while running it, then restarts
+        store.claim_next()
+        assert store.requeue_running() == (1, 0)
+    store.claim_next()
+    assert store.requeue_running() == (0, 1)
+    job = store.get("a")
+    assert job.status == FAILED and "out of memory" in job.error
+
+
+def test_clean_stop_does_not_count_as_an_attempt(make_settings):
+    _, store, _, _ = setup(make_settings)
+    store.add(make_job("a", 1.0))
+    for _ in range(MAX_ATTEMPTS + 2):
+        store.claim_next()
+        assert store.unclaim("a")
+    assert store.get("a").attempts == 0 and store.get("a").status == QUEUED
+
+
+def test_old_database_gets_new_columns(make_settings):
+    settings = make_settings()
+    settings.data_dir.mkdir(parents=True)
+    old = sqlite3.connect(settings.data_dir / "jobs.db")
+    old.execute(
+        "CREATE TABLE jobs (id TEXT PRIMARY KEY, status TEXT NOT NULL, model TEXT NOT NULL, "
+        "scale REAL, format TEXT NOT NULL, quality INTEGER NOT NULL, filename TEXT NOT NULL, "
+        "width INTEGER NOT NULL, height INTEGER NOT NULL, out_width INTEGER NOT NULL, "
+        "out_height INTEGER NOT NULL, tiles_done INTEGER NOT NULL DEFAULT 0, "
+        "tiles_total INTEGER NOT NULL DEFAULT 0, error TEXT, created_at REAL NOT NULL, "
+        "started_at REAL, finished_at REAL)"
+    )
+    old.execute(
+        "INSERT INTO jobs (id, status, model, format, quality, filename, width, height, "
+        "out_width, out_height, created_at) VALUES ('a', 'queued', 'general-x4', 'PNG', 95, "
+        "'a.png', 8, 6, 32, 24, 1.0)"
+    )
+    old.commit()
+    old.close()
+    store = JobStore(settings.data_dir / "jobs.db")
+    assert store.get("a").attempts == 0
+    assert store.claim_next().attempts == 1
+
+
+def test_stop_waits_for_a_job_that_is_saving(make_settings, monkeypatch):
+    _, store, workspace, runner = setup(make_settings)
+    saving, release = threading.Event(), threading.Event()
+    real_save = worker.save_image
+
+    def slow_save(*args, **kwargs):
+        saving.set()
+        release.wait(10)
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "save_image", slow_save)
+    add_with_upload(store, workspace, make_job("a", 1.0))
+    runner.start()
+    runner.notify()
+    assert saving.wait(10)
+    stopper = threading.Thread(target=runner.stop)
+    stopper.start()
+    stopper.join(0.3)
+    assert stopper.is_alive()  # still waiting for the worker
+    release.set()
+    stopper.join(10)
+    assert not stopper.is_alive()
+    # Past its last tile when asked to stop, so it finished; the store is still usable.
+    assert store.get("a").status == DONE
+    assert workspace.result(store.get("a")).is_file()
 
 
 def test_runner_processes_a_job(make_settings):
@@ -79,14 +163,14 @@ def test_cancel_stops_a_running_job(make_settings):
     assert not workspace.result(job).exists() and not workspace.upload("a").exists()
 
 
-def test_shutdown_leaves_the_job_for_the_next_start(make_settings):
+def test_shutdown_puts_the_job_back_in_the_queue(make_settings):
     _, store, workspace, runner = setup(make_settings)
     add_with_upload(store, workspace, make_job("a", 1.0))
     runner._stop.set()
     runner.run(store.claim_next())
-    assert store.get("a").status == RUNNING
+    job = store.get("a")
+    assert (job.status, job.attempts) == (QUEUED, 0)
     assert workspace.upload("a").exists()
-    assert store.requeue_running() == 1
 
 
 def test_cleanup_removes_expired_jobs_and_orphans(make_settings):

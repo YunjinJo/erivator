@@ -26,8 +26,14 @@ services:
       # ERIVATOR_ENABLED_MODELS: "general-x4"
     volumes:
       - erivator-data:/data
-    # Optional cap so a large job cannot take all of the NAS's memory:
-    # mem_limit: 3g
+    # Memory cap so one large job cannot take the NAS's memory. 3g suits a 4 GB NAS such
+    # as the DS925+: the largest model needs about 2.2 GB with a 200 MP result, and DSM
+    # keeps about 1 GB. A job that pushes past the cap stops the container; it is retried
+    # after the restart and failed after 3 tries. Raise this if you add memory.
+    mem_limit: 3g
+    # On stop, the current tile finishes and the job goes back to the queue. Large models
+    # can take about a minute per tile on a NAS CPU, so wait that long before killing it.
+    stop_grace_period: 90s
 
 volumes:
   erivator-data:
