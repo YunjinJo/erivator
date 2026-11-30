@@ -38,7 +38,7 @@ from erivator.pipeline import output_size
 
 from . import __version__
 from .config import Settings
-from .store import ACTIVE, DONE, QUEUED, RUNNING, Job, JobStore
+from .store import ACTIVE, DONE, QUEUED, Job, JobStore
 from .worker import JobRunner, Workspace
 
 log = logging.getLogger("erivator_server")
@@ -266,7 +266,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def store(request: Request) -> JobStore:
         return request.app.state.store
 
-    def job_info(job: Job, jobs: JobStore) -> JobInfo:
+    def job_info(job: Job, jobs: JobStore, prefix: str = "") -> JobInfo:
+        """``prefix`` is the ASGI root_path, so links work when the app is mounted below /."""
         if job.status == DONE:
             progress = 1.0
         else:
@@ -289,7 +290,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             created_at=_time(job.created_at),
             started_at=_time(job.started_at),
             finished_at=_time(job.finished_at),
-            result_url=f"/api/jobs/{job.id}/result" if job.status == DONE else None,
+            result_url=f"{prefix}/api/jobs/{job.id}/result" if job.status == DONE else None,
         )
 
     def get_job(job_id: str, jobs: JobStore) -> Job:
@@ -301,8 +302,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(UploadGate, owner=app, settings=settings)
 
     @app.get("/", include_in_schema=False)
-    def root() -> RedirectResponse:
-        return RedirectResponse("/docs")
+    def root(request: Request) -> RedirectResponse:
+        return RedirectResponse(request.scope.get("root_path", "") + "/docs")
 
     @app.get("/api/health")
     def health() -> dict:
@@ -371,7 +372,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if own_reservation:
                 reservation.release()
         runner.notify()
-        return job_info(job, jobs)
+        return job_info(job, jobs, request.scope.get("root_path", ""))
 
     def _prepare_job(
         file: UploadFile,
@@ -432,8 +433,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise
 
     @app.get("/api/jobs/{job_id}", dependencies=[Depends(require_key)])
-    def read_job(job_id: str, jobs: JobStore = Depends(store)) -> JobInfo:
-        return job_info(get_job(job_id, jobs), jobs)
+    def read_job(request: Request, job_id: str, jobs: JobStore = Depends(store)) -> JobInfo:
+        return job_info(get_job(job_id, jobs), jobs, request.scope.get("root_path", ""))
 
     @app.get(
         "/api/jobs/{job_id}/result",
@@ -471,11 +472,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if job.status in ACTIVE:
             request.app.state.runner.cancel(job.id)
         jobs.delete(job.id)
-        if job.status != RUNNING:
-            # A running job's worker may hold its files open (Windows cannot delete open
-            # files); it removes them itself once it sees the job is gone. Anything left
-            # behind by a race is picked up later as an orphan.
-            request.app.state.workspace.remove(job)
+        # Always try, even for a job that looked running: it may have finished in between.
+        # A file its worker still holds open (Windows cannot delete those) is left to the
+        # worker, which removes its files once it sees the job is gone, or to the orphan
+        # cleanup.
+        request.app.state.workspace.remove(job)
 
     return app
 

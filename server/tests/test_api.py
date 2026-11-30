@@ -182,7 +182,16 @@ def test_upload_under_a_url_prefix(make_settings, make_client):
     with TestClient(create_app(make_settings()), root_path="/erivator") as client:
         response = client.post("/erivator/api/jobs", files={"file": ("a.png", image_bytes())})
         assert response.status_code == 202
-        assert wait_for(client, response.json()["id"])["status"] == "done"
+        job_id = response.json()["id"]
+        done = client.get(f"/erivator/api/jobs/{job_id}").json()
+        while done["status"] in ("queued", "running"):
+            time.sleep(0.05)
+            done = client.get(f"/erivator/api/jobs/{job_id}").json()
+        # Links handed back include the prefix, so clients can follow them as given.
+        assert done["result_url"] == f"/erivator/api/jobs/{job_id}/result"
+        assert client.get(done["result_url"]).status_code == 200
+        root = client.get("/erivator/", follow_redirects=False)
+        assert root.headers["location"] == "/erivator/docs"
 
 
 def test_malformed_exif_orientation_is_ignored(client):

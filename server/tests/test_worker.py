@@ -173,6 +173,30 @@ def test_shutdown_puts_the_job_back_in_the_queue(make_settings):
     assert workspace.upload("a").exists()
 
 
+def test_model_cache_keeps_one_model_per_worker(make_settings):
+    _, _, _, runner = setup(make_settings)  # 1 worker
+    general = runner.upscaler("general-x4")
+    assert runner.upscaler("general-x4") is general
+    runner.upscaler("anime-x4")
+    assert runner.loaded_models() == ["anime-x4"]
+
+    _, _, _, two = setup(make_settings, workers=2)
+    for name in ("general-x4", "anime-x4", "general-x4"):
+        two.upscaler(name)
+    assert two.loaded_models() == ["anime-x4", "general-x4"]
+
+
+def test_cancellation_of_a_deleted_running_job_survives_cleanup(make_settings):
+    _, store, _, runner = setup(make_settings)
+    store.add(make_job("a", 1.0))
+    store.claim_next()
+    runner._running.add("a")  # as while its worker is between tiles
+    runner.cancel("a")
+    store.delete("a")  # what DELETE does
+    runner.cleanup(now=time.time())
+    assert "a" in runner._cancelled
+
+
 def test_files_that_cannot_be_deleted_yet_do_not_raise(make_settings, monkeypatch):
     _, store, workspace, runner = setup(make_settings)
     job = make_job("a", 1.0, status=DONE, finished_at=1.0)

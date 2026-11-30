@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 from erivator.engine import Upscaler
@@ -67,9 +68,14 @@ class JobRunner:
         self.settings = settings
         self.store = store
         self.workspace = workspace
-        self._upscalers: dict[str, Upscaler] = {}
+        # Most recently used last. Holds at most one model per worker: an ONNX Runtime
+        # session keeps its working memory (about 1.4 GB for the large models) after a run,
+        # so caching every model used would not fit a 3 GB container.
+        self._upscalers: OrderedDict[str, Upscaler] = OrderedDict()
         self._models_lock = threading.Lock()
+        self._jobs_lock = threading.Lock()
         self._cancelled: set[str] = set()
+        self._running: set[str] = set()
         self._wake = threading.Condition()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -111,14 +117,28 @@ class JobRunner:
 
     def cancel(self, job_id: str) -> None:
         """Ask a running job to stop at its next tile."""
-        self._cancelled.add(job_id)
+        with self._jobs_lock:
+            self._cancelled.add(job_id)
 
     def upscaler(self, model: str) -> Upscaler:
+        """The session for ``model``, loading it and evicting the least recently used one
+        beyond one per worker. A worker still using an evicted session keeps it alive until
+        its job ends."""
         with self._models_lock:
-            if model not in self._upscalers:
-                path = resolve_model(model, self.settings.models_dir)
-                self._upscalers[model] = Upscaler(path, threads=self.settings.threads or None)
-            return self._upscalers[model]
+            if model in self._upscalers:
+                self._upscalers.move_to_end(model)
+                return self._upscalers[model]
+            while len(self._upscalers) >= self.settings.workers:
+                evicted, _ = self._upscalers.popitem(last=False)
+                log.info("unloaded model %s", evicted)
+            path = resolve_model(model, self.settings.models_dir)
+            upscaler = Upscaler(path, threads=self.settings.threads or None)
+            self._upscalers[model] = upscaler
+            return upscaler
+
+    def loaded_models(self) -> list[str]:
+        with self._models_lock:
+            return list(self._upscalers)
 
     def _work(self) -> None:
         while not self._stop.is_set():
@@ -134,6 +154,8 @@ class JobRunner:
         dest = self.workspace.result(job)
         partial = dest.with_name(dest.name + ".part")
         shutting_down = False
+        with self._jobs_lock:
+            self._running.add(job.id)
 
         def progress(done: int, total: int) -> None:
             if self._stop.is_set():
@@ -176,7 +198,9 @@ class JobRunner:
             _unlink(partial)
             if not shutting_down:
                 _unlink(upload)
-            self._cancelled.discard(job.id)
+            with self._jobs_lock:
+                self._running.discard(job.id)
+                self._cancelled.discard(job.id)
 
     def _cleanup_loop(self) -> None:
         while not self._stop.is_set():
@@ -194,8 +218,11 @@ class JobRunner:
         for job in expired:
             self.workspace.remove(job)
             self.store.delete(job.id)
-        known = self.store.ids()
-        self._cancelled.intersection_update(known)
+        with self._jobs_lock:
+            # A running job may already be deleted from the store; it still needs its
+            # cancellation and its files until its worker lets go of them.
+            known = self.store.ids() | self._running
+            self._cancelled.intersection_update(known)
         for folder in (self.workspace.uploads, self.workspace.results):
             for path in folder.iterdir():
                 job_id = path.name.split(".", 1)[0]
