@@ -132,7 +132,9 @@ class JobRunner:
                 self._upscalers.move_to_end(model)
                 return self._upscalers[model]
             while len(self._upscalers) >= self.settings.workers:
-                evicted, _ = self._upscalers.popitem(last=False)
+                # popitem's value is dropped at once, so the old session (and its working
+                # memory) is freed before the new one is created.
+                evicted = self._upscalers.popitem(last=False)[0]
                 log.info("unloaded model %s", evicted)
             path = resolve_model(model, self.settings.models_dir)
             upscaler = Upscaler(path, threads=self.settings.threads or None)
@@ -144,9 +146,14 @@ class JobRunner:
             return list(self._upscalers)
 
     def _work(self) -> None:
+        # Jobs this worker could not put back in the queue yet (the store was failing).
+        to_requeue: set[str] = set()
         while not self._stop.is_set():
             job = None
             try:
+                for job_id in list(to_requeue):
+                    self.store.unclaim(job_id)
+                    to_requeue.discard(job_id)
                 job = self.store.claim_next()
                 if job is None:
                     with self._wake:
@@ -155,13 +162,10 @@ class JobRunner:
                 self.run(job)
             except Exception:
                 # Typically storage trouble (a full disk makes SQLite writes fail). Keep the
-                # worker alive, put the job back if the store works again, and retry later.
+                # worker alive, put the job back once the store works again, and retry.
                 log.exception("worker error; retrying in %.0fs", ERROR_BACKOFF)
                 if job is not None:
-                    try:
-                        self.store.unclaim(job.id)
-                    except Exception:
-                        log.warning("could not put job %s back in the queue yet", job.id)
+                    to_requeue.add(job.id)
                 self._stop.wait(ERROR_BACKOFF)
 
     def run(self, job: Job) -> None:
@@ -196,6 +200,11 @@ class JobRunner:
                 result, partial, fmt=job.format, quality=job.quality, icc_profile=image.icc_profile
             )
             partial.replace(dest)
+            sizes = (image.width, image.height, *result.size)
+            if sizes != (job.width, job.height, job.out_width, job.out_height):
+                # The upload probe reads only the header, so a PNG with its rotation stored
+                # after the pixels was recorded unrotated; keep what was really made.
+                self.store.set_sizes(job.id, *sizes)
         except _ShuttingDown:
             self.store.unclaim(job.id)  # back in the queue; its input stays
         except _Cancelled:

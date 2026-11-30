@@ -144,6 +144,13 @@ class JobStore:
             )
             return cursor.rowcount == 1
 
+    def set_sizes(self, job_id: str, width: int, height: int, out_width: int, out_height: int):
+        with self._lock:
+            self._db.execute(
+                "UPDATE jobs SET width = ?, height = ?, out_width = ?, out_height = ? WHERE id = ?",
+                (width, height, out_width, out_height, job_id),
+            )
+
     def set_progress(self, job_id: str, done: int, total: int) -> None:
         with self._lock:
             self._db.execute(

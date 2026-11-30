@@ -2,6 +2,7 @@ import asyncio
 import io
 import threading
 import time
+import zlib
 
 import numpy as np
 import pytest
@@ -198,6 +199,29 @@ def test_upload_under_a_url_prefix(make_settings, make_client):
         assert client.get(done["result_url"]).status_code == 200
         root = client.get("/erivator/", follow_redirects=False)
         assert root.headers["location"] == "/erivator/docs"
+
+
+def test_rotation_found_only_after_the_pixels_corrects_the_sizes(client):
+    # A PNG whose eXIf chunk comes after the image data: the upload probe (header only)
+    # sees no rotation, the worker does, and the job ends up with the real sizes.
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    payload = exif.tobytes()[6:]  # the chunk holds the TIFF data without "Exif\0\0"
+    png = image_bytes((20, 10))
+    chunk = len(payload).to_bytes(4, "big") + b"eXIf" + payload
+    chunk += zlib.crc32(b"eXIf" + payload).to_bytes(4, "big")
+    late = png[:-12] + chunk + png[-12:]  # just before IEND
+    job = submit(client, late, filename="late.png").json()
+    assert (job["width"], job["height"]) == (20, 10)
+    done = wait_for(client, job["id"])
+    assert (done["width"], done["height"], done["out_width"], done["out_height"]) == (
+        10,
+        20,
+        40,
+        80,
+    )
+    image = Image.open(io.BytesIO(client.get(done["result_url"]).content))
+    assert image.size == (40, 80)
 
 
 def test_malformed_exif_orientation_is_ignored(client):

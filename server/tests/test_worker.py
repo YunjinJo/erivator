@@ -186,6 +186,16 @@ def test_worker_survives_storage_errors(make_settings, monkeypatch):
         return real_set_progress(*args)
 
     monkeypatch.setattr(store, "set_progress", flaky_set_progress)
+    unclaim_failures = [1]  # still failing when the worker first tries to requeue the job
+    real_unclaim = store.unclaim
+
+    def flaky_unclaim(job_id):
+        if unclaim_failures[0]:
+            unclaim_failures[0] -= 1
+            raise sqlite3.OperationalError("database or disk is full")
+        return real_unclaim(job_id)
+
+    monkeypatch.setattr(store, "unclaim", flaky_unclaim)
     add_with_upload(store, workspace, make_job("a", 1.0))
     runner.start()
     try:
