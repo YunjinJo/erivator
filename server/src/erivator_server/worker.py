@@ -1,0 +1,184 @@
+"""Background threads that run queued jobs, and removal of expired results."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from pathlib import Path
+
+from erivator.engine import Upscaler
+from erivator.imageio import load_image, save_image
+from erivator.models import resolve_model
+from erivator.pipeline import ImageTooLarge, upscale_image
+
+from .config import Settings
+from .store import CANCELLED, DONE, FAILED, Job, JobStore
+
+log = logging.getLogger("erivator_server")
+
+EXTENSIONS = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}
+_CLEANUP_INTERVAL = 600.0
+_ORPHAN_AGE = 3600.0
+
+
+class Workspace:
+    """Where uploads and results live under the data folder."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.uploads = root / "uploads"
+        self.results = root / "results"
+        for folder in (self.uploads, self.results):
+            folder.mkdir(parents=True, exist_ok=True)
+
+    def upload(self, job_id: str) -> Path:
+        return self.uploads / job_id
+
+    def result(self, job: Job) -> Path:
+        return self.results / f"{job.id}.{EXTENSIONS[job.format]}"
+
+    def remove(self, job: Job) -> None:
+        for path in (self.upload(job.id), self.result(job)):
+            path.unlink(missing_ok=True)
+
+
+class _Cancelled(Exception):
+    pass
+
+
+class _ShuttingDown(Exception):
+    pass
+
+
+class JobRunner:
+    def __init__(self, settings: Settings, store: JobStore, workspace: Workspace) -> None:
+        self.settings = settings
+        self.store = store
+        self.workspace = workspace
+        self._upscalers: dict[str, Upscaler] = {}
+        self._models_lock = threading.Lock()
+        self._cancelled: set[str] = set()
+        self._wake = threading.Condition()
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+
+    def start(self) -> None:
+        requeued = self.store.requeue_running()
+        if requeued:
+            log.info("requeued %d job(s) interrupted by a restart", requeued)
+        for i in range(self.settings.workers):
+            self._threads.append(
+                threading.Thread(target=self._work, name=f"erivator-worker-{i}", daemon=True)
+            )
+        self._threads.append(
+            threading.Thread(target=self._cleanup_loop, name="erivator-cleanup", daemon=True)
+        )
+        for thread in self._threads:
+            thread.start()
+
+    def stop(self, timeout: float = 10.0) -> None:
+        """Stop after the current tile. Interrupted jobs stay running and are requeued on
+        the next start."""
+        self._stop.set()
+        with self._wake:
+            self._wake.notify_all()
+        for thread in self._threads:
+            thread.join(timeout)
+
+    def notify(self) -> None:
+        with self._wake:
+            self._wake.notify()
+
+    def cancel(self, job_id: str) -> None:
+        """Ask a running job to stop at its next tile."""
+        self._cancelled.add(job_id)
+
+    def upscaler(self, model: str) -> Upscaler:
+        with self._models_lock:
+            if model not in self._upscalers:
+                path = resolve_model(model, self.settings.models_dir)
+                self._upscalers[model] = Upscaler(path, threads=self.settings.threads or None)
+            return self._upscalers[model]
+
+    def _work(self) -> None:
+        while not self._stop.is_set():
+            job = self.store.claim_next()
+            if job is None:
+                with self._wake:
+                    self._wake.wait(timeout=2.0)
+                continue
+            self.run(job)
+
+    def run(self, job: Job) -> None:
+        upload = self.workspace.upload(job.id)
+        dest = self.workspace.result(job)
+        partial = dest.with_name(dest.name + ".part")
+        shutting_down = False
+
+        def progress(done: int, total: int) -> None:
+            if self._stop.is_set():
+                raise _ShuttingDown
+            if job.id in self._cancelled:
+                raise _Cancelled
+            self.store.set_progress(job.id, done, total)
+
+        started = time.perf_counter()
+        try:
+            image = load_image(upload)
+            result = upscale_image(
+                image,
+                self.upscaler(job.model),
+                scale=job.scale,
+                max_output_pixels=self.settings.max_output_pixels,
+                progress=progress,
+            )
+            save_image(
+                result, partial, fmt=job.format, quality=job.quality, icc_profile=image.icc_profile
+            )
+            partial.replace(dest)
+        except _ShuttingDown:
+            shutting_down = True
+        except _Cancelled:
+            self.store.finish(job.id, CANCELLED)
+        except (ImageTooLarge, ValueError, OSError) as e:
+            log.info("job %s failed: %s", job.id, e)
+            self.store.finish(job.id, FAILED, str(e))
+        except Exception:
+            log.exception("job %s failed unexpectedly", job.id)
+            self.store.finish(job.id, FAILED, "internal error")
+        else:
+            if self.store.finish(job.id, DONE):
+                log.info("job %s done in %.1fs", job.id, time.perf_counter() - started)
+            else:  # deleted while it was running
+                dest.unlink(missing_ok=True)
+        finally:
+            partial.unlink(missing_ok=True)
+            if not shutting_down:
+                upload.unlink(missing_ok=True)
+            self._cancelled.discard(job.id)
+
+    def _cleanup_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.cleanup()
+            except Exception:
+                log.exception("cleanup failed")
+            self._stop.wait(_CLEANUP_INTERVAL)
+
+    def cleanup(self, now: float | None = None) -> int:
+        """Delete expired jobs with their files, and files no job refers to. Returns the
+        number of jobs deleted."""
+        now = time.time() if now is None else now
+        expired = self.store.finished_before(now - self.settings.result_ttl_seconds)
+        for job in expired:
+            self.workspace.remove(job)
+            self.store.delete(job.id)
+        known = self.store.ids()
+        self._cancelled.intersection_update(known)
+        for folder in (self.workspace.uploads, self.workspace.results):
+            for path in folder.iterdir():
+                job_id = path.name.split(".", 1)[0]
+                if job_id not in known and path.stat().st_mtime < now - _ORPHAN_AGE:
+                    path.unlink(missing_ok=True)
+        return len(expired)

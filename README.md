@@ -2,7 +2,13 @@
 
 AI 모델(Real-ESRGAN)로 이미지를 업스케일하는 프로그램입니다. NAS 컨테이너, PC, 브라우저, 모바일 앱 등 여러 환경에서 쓰는 것이 목표입니다. 전체 계획은 [docs/PLAN.md](docs/PLAN.md)에 있습니다.
 
-현재 단계: **Phase 1 — 코어 + CLI**. 서버, 웹 UI, 모바일 앱은 아직 없습니다.
+현재 단계: **Phase 2 — 서버 + Docker**. 명령줄 도구(CLI)와 HTTP API 서버가 있고, 서버는 Docker 이미지로 NAS에서 실행할 수 있습니다. 웹 UI와 모바일 앱은 아직 없습니다.
+
+| 구성 | 위치 | 설명 |
+|---|---|---|
+| 코어 + CLI | [core/](core) | ONNX 모델 실행, 타일 처리, 이미지 입출력, `erivator` 명령 |
+| 서버 | [server/](server) | 업로드를 받아 작업 큐로 처리하는 HTTP API (`erivator-server`) |
+| 배포 | [deploy/](deploy) | Dockerfile, docker-compose.yml. NAS 설치는 [docs/SYNOLOGY.md](docs/SYNOLOGY.md) |
 
 ## 준비
 
@@ -62,6 +68,36 @@ uv run erivator bench -m general-x4 --size 512        # 속도 측정
 - **입력**: 사진 회전 정보(EXIF)를 반영합니다. 투명 배경은 따로 Lanczos로 확대합니다. 흑백은 흑백으로 저장하고, 16비트 흑백 입력은 16비트 정밀도로 처리합니다. CMYK 등은 RGB로 바꿉니다. 애니메이션 이미지는 첫 프레임만 씁니다.
 - **출력**: ICC 색 프로필은 유지합니다. EXIF(카메라 정보, GPS 위치)는 복사하지 않습니다. JPEG는 투명을 지원하지 않아 흰 배경 위에 합칩니다. WebP는 한 변이 16383픽셀을 넘을 수 없습니다.
 
+## 서버
+
+업로드한 이미지를 작업 큐에 넣고 차례로 처리하는 HTTP API입니다. 작업 기록은 SQLite에 남기고, 결과는 정해진 시간이 지나면 지웁니다.
+
+```sh
+uv run erivator-server                    # http://localhost:8080/docs 에서 바로 써 볼 수 있음
+```
+
+| API | 설명 |
+|---|---|
+| `POST /api/jobs` | 이미지 업로드(multipart의 `file`). 선택 항목: `model`, `scale`, `format`, `quality` |
+| `GET /api/jobs/{id}` | 상태(`queued`, `running`, `done`, `failed`, `cancelled`)와 진행률 |
+| `GET /api/jobs/{id}/result` | 결과 이미지 |
+| `DELETE /api/jobs/{id}` | 취소하고 지우기 |
+| `GET /api/models` | 이 서버에서 쓸 수 있는 모델 |
+| `GET /api/health` | 상태 확인 (키 불필요) |
+
+- 작업 ID는 추측할 수 없는 무작위 값이고, 작업 목록을 보여 주는 API는 없습니다. 그래서 API 키가 없어도 다른 사람의 결과를 찾아볼 수 없습니다.
+- 설정은 `ERIVATOR_*` 환경변수로 합니다(API 키, 동시 처리 수, 크기 상한, 결과 보관 시간 등). 전체 목록은 [docs/SYNOLOGY.md](docs/SYNOLOGY.md#설정)에 있습니다.
+- 처리 중에 서버가 다시 시작되면 그 작업은 대기열로 돌아갑니다.
+
+### Docker
+
+```sh
+docker build -f deploy/Dockerfile -t erivator .
+docker run -d -p 8080:8080 -v erivator-data:/data erivator
+```
+
+이미지에는 변환이 끝난 모델 네 개가 들어 있고 PyTorch는 없습니다. `main`에 병합되면 GitHub Actions가 `amd64`와 `arm64` 이미지를 `ghcr.io/yunjinjo/erivator`에 올립니다. Synology 설치는 [docs/SYNOLOGY.md](docs/SYNOLOGY.md)를 보세요.
+
 ## 개발
 
 ```sh
@@ -70,7 +106,7 @@ uv run ruff check
 uv run ruff format
 ```
 
-`core/tests/test_real_models.py`는 실제 모델이 설치되어 있을 때만 돌아갑니다. CI(GitHub Actions)는 Ubuntu와 Windows에서 린트와 테스트를 실행합니다.
+`core/tests/test_real_models.py`는 실제 모델이 설치되어 있을 때만 돌아갑니다. CI(GitHub Actions)는 Ubuntu와 Windows에서 린트와 테스트를 실행합니다. PR에서는 Docker 이미지를 빌드해 컨테이너를 띄우고, [deploy/smoke_test.py](deploy/smoke_test.py)로 실제 업로드부터 결과 다운로드까지 확인합니다.
 
 ## 라이선스
 

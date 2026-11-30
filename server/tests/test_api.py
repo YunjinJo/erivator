@@ -1,0 +1,151 @@
+import io
+
+import numpy as np
+from PIL import Image
+from server_helpers import image_bytes, submit, wait_for
+
+
+def test_health_needs_no_key(make_client):
+    client = make_client(api_key="secret")
+    assert client.get("/api/health").json()["status"] == "ok"
+
+
+def test_models_lists_installed_and_enabled(client, make_client):
+    models = {m["name"]: m for m in client.get("/api/models").json()}
+    assert set(models) == {"general-x4", "anime-x4"}
+    assert models["general-x4"]["default"] and models["general-x4"]["scale"] == 4
+
+    limited = make_client(enabled_models=("anime-x4", "photo-x4"))
+    assert [m["name"] for m in limited.get("/api/models").json()] == ["anime-x4"]
+
+
+def test_upload_process_and_download(client):
+    response = submit(client, image_bytes((8, 6)), filename="C:\\fakepath\\photo.png")
+    assert response.status_code == 202
+    job = response.json()
+    assert job["status"] in ("queued", "running", "done")
+    assert (job["model"], job["width"], job["out_width"], job["out_height"]) == (
+        "general-x4",
+        8,
+        32,
+        24,
+    )
+
+    done = wait_for(client, job["id"])
+    assert done["status"] == "done" and done["progress"] == 1.0
+    assert done["result_url"] == f"/api/jobs/{job['id']}/result"
+
+    result = client.get(done["result_url"])
+    assert result.status_code == 200
+    assert result.headers["content-type"] == "image/png"
+    assert 'filename="photo_x4.png"' in result.headers["content-disposition"]
+    image = Image.open(io.BytesIO(result.content))
+    assert image.size == (32, 24) and image.getpixel((31, 23)) == (10, 200, 30)
+
+
+def test_format_scale_and_model_options(client):
+    job = submit(
+        client, image_bytes((8, 6)), model="anime-x4", scale=2, format="jpeg", quality=80
+    ).json()
+    assert (job["model"], job["scale"], job["format"]) == ("anime-x4", 2.0, "jpeg")
+    done = wait_for(client, job["id"])
+    result = client.get(done["result_url"])
+    assert result.headers["content-type"] == "image/jpeg"
+    assert Image.open(io.BytesIO(result.content)).size == (16, 12)
+
+
+def test_exif_rotation_is_reflected_in_sizes(client):
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    data = image_bytes((20, 10), fmt="JPEG", exif=exif.tobytes())
+    job = submit(client, data, filename="rotated.jpg").json()
+    assert (job["width"], job["height"], job["format"]) == (10, 20, "jpeg")
+    done = wait_for(client, job["id"])
+    assert Image.open(io.BytesIO(client.get(done["result_url"]).content)).size == (40, 80)
+
+    # Pillow writes a PNG's eXIf chunk before the pixel data, where the probe reads it.
+    png = image_bytes((20, 10), exif=exif.tobytes())
+    job = submit(client, png, filename="rotated.png").json()
+    assert (job["width"], job["height"], job["format"]) == (10, 20, "png")
+
+
+def test_rejects_bad_requests(client):
+    png = image_bytes()
+    assert submit(client, b"not an image").status_code == 400
+    assert submit(client, png, model="photo-x4").status_code == 400  # not installed
+    assert submit(client, png, scale=0).status_code == 400
+    assert submit(client, png, scale=99).status_code == 400
+    assert submit(client, png, format="tiff").status_code == 400
+    assert submit(client, png, quality=0).status_code == 422
+
+
+def test_size_limits(make_client):
+    small = make_client(max_input_mp=0.0001, max_output_mp=0.001, max_upload_mb=0.01)
+    assert submit(small, image_bytes((20, 10))).status_code == 413  # 200 px > 100 px input
+    response = submit(small, image_bytes((10, 5)))  # 50 px in, 800 px out: fits
+    assert response.status_code == 202
+    assert submit(small, image_bytes((10, 9))).status_code == 413  # 1440 px out > 1000
+    big_upload = image_bytes((10, 5)) + b"\0" * 20_000  # file is over 10 KB
+    assert submit(small, big_upload).status_code == 413
+
+
+def test_upload_too_large_is_refused_before_reading(make_client):
+    client = make_client(max_upload_mb=0.001)
+    response = client.post(
+        "/api/jobs",
+        content=b"x" * 2_000_000,
+        headers={"content-type": "multipart/form-data; boundary=x"},
+    )
+    assert response.status_code == 413
+
+
+def test_webp_side_limit_is_checked_up_front(client):
+    response = submit(client, image_bytes((5000, 1)), format="webp")
+    assert response.status_code == 400 and "16383" in response.json()["detail"]
+
+
+def test_api_key(make_client):
+    client = make_client(api_key="secret")
+    assert client.get("/api/models").status_code == 401
+    assert client.get("/api/models", headers={"X-API-Key": "wrong"}).status_code == 401
+    headers = {"X-API-Key": "secret"}
+    assert client.get("/api/models", headers=headers).status_code == 200
+    assert submit(client, image_bytes()).status_code == 401
+    job = submit(client, image_bytes(), headers=headers).json()
+    assert wait_for(client, job["id"], headers=headers)["status"] == "done"
+    assert client.get(f"/api/jobs/{job['id']}/result").status_code == 401
+
+
+def test_failed_job_reports_error_and_has_no_result(client):
+    # Noise does not compress, so cutting the end leaves a readable header and broken pixels.
+    noise = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(noise).save(buf, format="PNG")
+    truncated = buf.getvalue()[:-2000]
+    job = submit(client, truncated).json()
+    done = wait_for(client, job["id"])
+    assert done["status"] == "failed" and done["error"]
+    assert client.get(f"/api/jobs/{job['id']}/result").status_code == 409
+
+
+def test_delete_removes_job_and_files(client, tmp_path):
+    job = submit(client, image_bytes()).json()
+    wait_for(client, job["id"])
+    assert client.delete(f"/api/jobs/{job['id']}").status_code == 204
+    assert client.get(f"/api/jobs/{job['id']}").status_code == 404
+    assert client.delete(f"/api/jobs/{job['id']}").status_code == 404
+    assert list((tmp_path / "data" / "results").iterdir()) == []
+
+
+def test_full_queue_is_refused(make_client):
+    assert submit(make_client(max_queue=0), image_bytes()).status_code == 429
+
+
+def test_unknown_job(client):
+    assert client.get("/api/jobs/nope").status_code == 404
+    assert client.get("/api/jobs/nope/result").status_code == 404
+
+
+def test_root_points_to_docs(client):
+    response = client.get("/", follow_redirects=False)
+    assert response.status_code in (302, 307) and response.headers["location"] == "/docs"
