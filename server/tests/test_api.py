@@ -5,12 +5,13 @@ import time
 
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 from PIL import Image
 from server_helpers import image_bytes, submit, wait_for
 
 from erivator_server import app as app_module
 from erivator_server import worker
-from erivator_server.app import Admission, QueueFull
+from erivator_server.app import Admission, QueueFull, create_app
 
 
 def test_health_needs_no_key(make_client):
@@ -122,7 +123,7 @@ def test_chunked_upload_without_length_is_cut_off(make_client, tmp_path):
     assert list((tmp_path / "data" / "uploads").iterdir()) == []
 
 
-def stream_upload(client, headers=(), chunks: int = 64) -> tuple[int, int]:
+def stream_upload(client, headers=(), chunks: int = 64, root_path: str = "") -> tuple[int, int]:
     """POST a 4 MB chunked upload straight into the ASGI app; returns (status, chunks read).
 
     The test client buffers the whole body before calling the app, which would hide
@@ -148,10 +149,10 @@ def stream_upload(client, headers=(), chunks: int = 64) -> tuple[int, int]:
         "http_version": "1.1",
         "method": "POST",
         "scheme": "http",
-        "path": "/api/jobs",
-        "raw_path": b"/api/jobs",
+        "path": root_path + "/api/jobs",
+        "raw_path": (root_path + "/api/jobs").encode(),
         "query_string": b"",
-        "root_path": "",
+        "root_path": root_path,
         "headers": [(b"content-type", b"multipart/form-data; boundary=x"), *headers],
         "client": ("127.0.0.1", 1),
         "server": ("127.0.0.1", 80),
@@ -172,6 +173,36 @@ def test_refused_uploads_are_not_read_at_all(make_client):
     assert stream_upload(make_client(api_key="secret")) == (401, 0)
     assert stream_upload(make_client(api_key="secret"), [(b"x-api-key", b"nope")]) == (401, 0)
     assert stream_upload(make_client(max_queue=0)) == (429, 0)
+
+
+def test_upload_under_a_url_prefix(make_settings, make_client):
+    # Behind a reverse proxy path or `uvicorn --root-path`, the gate still applies...
+    assert stream_upload(make_client(max_queue=0), root_path="/erivator") == (429, 0)
+    # ...and a normal upload still gets its queue place handed over.
+    with TestClient(create_app(make_settings()), root_path="/erivator") as client:
+        response = client.post("/erivator/api/jobs", files={"file": ("a.png", image_bytes())})
+        assert response.status_code == 202
+        assert wait_for(client, response.json()["id"])["status"] == "done"
+
+
+def test_malformed_exif_orientation_is_ignored(client):
+    # Orientation stored as the text "sideways" (Pillow refuses to write that itself):
+    # big-endian TIFF header, one IFD entry (tag 0x0112, type ASCII, 9 bytes at offset 26).
+    text = (
+        b"Exif\0\0MM\0\x2a\0\0\0\x08"
+        + b"\0\x01"
+        + b"\x01\x12\0\x02\0\0\0\x09\0\0\0\x1a"
+        + b"\0\0\0\0"
+        + b"sideways\0"
+    )
+    out_of_range = Image.Exif()
+    out_of_range[0x0112] = 9
+    for exif in (text, out_of_range.tobytes()):
+        response = submit(client, image_bytes((20, 10), fmt="JPEG", exif=exif), filename="o.jpg")
+        assert response.status_code == 202
+        job = response.json()
+        assert (job["width"], job["height"]) == (20, 10)
+        assert wait_for(client, job["id"])["status"] == "done"
 
 
 def test_queue_limit_holds_for_concurrent_uploads(make_client, monkeypatch):

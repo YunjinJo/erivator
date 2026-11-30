@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 from collections.abc import Mapping
@@ -76,6 +77,8 @@ class Settings:
                 value = kind(raw)
             except ValueError:
                 raise ValueError(f"ERIVATOR_{name} must be a number, got '{raw}'") from None
+            if not math.isfinite(value):  # float() accepts "inf" and "nan"
+                raise ValueError(f"ERIVATOR_{name} must be a finite number, got '{raw}'")
             if value < 0:
                 raise ValueError(f"ERIVATOR_{name} must not be negative")
             return value

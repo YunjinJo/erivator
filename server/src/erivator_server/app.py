@@ -45,6 +45,8 @@ log = logging.getLogger("erivator_server")
 
 MEDIA_TYPES = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 MAX_SCALE = 16.0
+# Numeric on purpose: Starlette renamed this constant (REQUEST_ENTITY_TOO_LARGE before).
+TOO_LARGE = 413
 # Room for multipart headers and form fields on top of the file itself.
 _FORM_OVERHEAD = 1024 * 1024
 
@@ -154,7 +156,7 @@ class UploadGate:
         self.too_large = f"upload is larger than {settings.max_upload_mb:g} MB"
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != self.path:
+        if scope["type"] != "http" or scope["method"] != "POST" or _route_path(scope) != self.path:
             await self.app(scope, receive, send)
             return
         headers = dict(scope["headers"])
@@ -180,7 +182,7 @@ class UploadGate:
                 received += len(message.get("body", b""))
                 if received > self.limit:
                     # Raised inside the request's body parsing, so FastAPI answers with it.
-                    raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, self.too_large)
+                    raise HTTPException(TOO_LARGE, self.too_large)
             return message
 
         scope.setdefault("state", {})["reservation"] = reservation
@@ -192,6 +194,15 @@ class UploadGate:
 
 async def _reply(scope, receive, send, code: int, detail: str) -> None:
     await JSONResponse({"detail": detail}, status_code=code)(scope, receive, send)
+
+
+def _route_path(scope) -> str:
+    """The path the router matches: ``scope["path"]`` without the ASGI ``root_path``, as
+    when the app is mounted under a prefix or uvicorn runs with ``--root-path``."""
+    path, root = scope["path"], scope.get("root_path", "")
+    if root and path.startswith(root):
+        return path[len(root) :] or "/"
+    return path
 
 
 def _time(value: float | None) -> datetime | None:
@@ -325,24 +336,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         jobs: JobStore = request.app.state.store
         workspace: Workspace = request.app.state.workspace
         runner: JobRunner = request.app.state.runner
-        # Taken by UploadGate before the body was read; given back there if unused.
-        reservation: Reservation = request.state.reservation
-
-        model = model or settings.default_model
-        if model not in {spec.name for spec in available_models()}:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"model '{model}' is not available")
-        if scale is not None and not 0 < scale <= MAX_SCALE:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"scale must be in (0, {MAX_SCALE:g}]")
+        # Normally taken by UploadGate before the body was read and given back there if
+        # unused. Should a request reach here without one, reserve (and release) here.
+        reservation: Reservation | None = getattr(request.state, "reservation", None)
+        own_reservation = reservation is None
+        if own_reservation:
+            try:
+                reservation = request.app.state.admission.reserve()
+            except QueueFull:
+                raise HTTPException(
+                    status.HTTP_429_TOO_MANY_REQUESTS, "the queue is full; try later"
+                ) from None
         try:
-            out_format = normalize_format(format) if format else None
-        except ValueError as e:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from None
-        job = _prepare_job(file, workspace, model, scale, out_format, quality)
-        try:
-            reservation.admit(lambda: jobs.add(job))
-        except BaseException:
-            workspace.remove(job)
-            raise
+            model = model or settings.default_model
+            if model not in {spec.name for spec in available_models()}:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST, f"model '{model}' is not available"
+                )
+            if scale is not None and not 0 < scale <= MAX_SCALE:
+                raise HTTPException(
+                    status.HTTP_400_BAD_REQUEST, f"scale must be in (0, {MAX_SCALE:g}]"
+                )
+            try:
+                out_format = normalize_format(format) if format else None
+            except ValueError as e:
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from None
+            job = _prepare_job(file, workspace, model, scale, out_format, quality)
+            try:
+                reservation.admit(lambda: jobs.add(job))
+            except BaseException:
+                workspace.remove(job)
+                raise
+        finally:
+            if own_reservation:
+                reservation.release()
         runner.notify()
         return job_info(job, jobs)
 
@@ -362,7 +389,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 shutil.copyfileobj(file.file, out, 1024 * 1024)
             if upload.stat().st_size > settings.max_upload_bytes:
                 raise HTTPException(
-                    status.HTTP_413_CONTENT_TOO_LARGE,
+                    TOO_LARGE,
                     f"upload is larger than {settings.max_upload_mb:g} MB",
                 )
             width, height, source_format = _probe(upload, settings)
@@ -372,7 +399,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             needed = max(width * height * spec.scale**2, out_w * out_h)
             if needed > settings.max_output_pixels:
                 raise HTTPException(
-                    status.HTTP_413_CONTENT_TOO_LARGE,
+                    TOO_LARGE,
                     f"{width}x{height} at {final_scale:g}x needs {needed / 1e6:.0f} MP, over the "
                     f"{settings.max_output_mp:g} MP limit",
                 )
@@ -476,7 +503,7 @@ def _probe(path, settings: Settings) -> tuple[int, int, str | None]:
             orientation = _orientation(im)
     except Image.DecompressionBombError:
         raise HTTPException(
-            status.HTTP_413_CONTENT_TOO_LARGE,
+            TOO_LARGE,
             f"image is over the {settings.max_input_mp:g} MP input limit",
         ) from None
     except (UnidentifiedImageError, OSError):
@@ -485,7 +512,7 @@ def _probe(path, settings: Settings) -> tuple[int, int, str | None]:
         ) from None
     if width * height > settings.max_input_pixels:
         raise HTTPException(
-            status.HTTP_413_CONTENT_TOO_LARGE,
+            TOO_LARGE,
             f"{width}x{height} is over the {settings.max_input_mp:g} MP input limit",
         )
     if orientation in (5, 6, 7, 8):
@@ -503,16 +530,16 @@ def _orientation(im: Image.Image) -> int:
     rotated correctly when the image is processed.
     """
     raw = im.info.get("exif")
-    if raw is None:
-        if im.format == "PNG":
-            return 1
-        try:
-            return int(im.getexif().get(0x0112, 1))
-        except (OSError, ValueError):
-            return 1
-    exif = Image.Exif()
     try:
-        exif.load(raw)
-    except (OSError, ValueError, SyntaxError):
-        return 1
-    return int(exif.get(0x0112, 1))
+        if raw is None:
+            if im.format == "PNG":
+                return 1
+            value = im.getexif().get(0x0112, 1)
+        else:
+            exif = Image.Exif()
+            exif.load(raw)
+            value = exif.get(0x0112, 1)
+        orientation = int(value)
+    except (OSError, ValueError, SyntaxError, TypeError):
+        return 1  # unreadable or malformed metadata counts as absent
+    return orientation if 1 <= orientation <= 8 else 1
