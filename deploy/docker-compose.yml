@@ -18,8 +18,10 @@ services:
       ERIVATOR_WORKERS: "1"
       # CPU threads per image. 0 = all cores; lower it to leave room for other services.
       ERIVATOR_THREADS: "0"
-      # Largest result in megapixels (200 MP is about 600 MB of memory).
-      ERIVATOR_MAX_OUTPUT_MP: "200"
+      # Largest result in megapixels. Results take about 5-6 MB of memory per MP on top of
+      # the model (0.5 GB for general-x4, 1.6 GB for the others), so 150 MP keeps the
+      # largest model under the 3g cap below. 200 fits if you only use general-x4.
+      ERIVATOR_MAX_OUTPUT_MP: "150"
       # Finished results are deleted after this many hours.
       ERIVATOR_RESULT_TTL_HOURS: "24"
       # Offer only some models, e.g. on a NAS with 2 GB of memory:
@@ -27,9 +29,10 @@ services:
     volumes:
       - erivator-data:/data
     # Memory cap so one large job cannot take the NAS's memory. 3g suits a 4 GB NAS such
-    # as the DS925+: the largest model needs about 2.2 GB with a 200 MP result, and DSM
+    # as the DS925+: the largest model with a 150 MP result needs about 2.5 GB, and DSM
     # keeps about 1 GB. A job that pushes past the cap stops the container; it is retried
-    # after the restart and failed after 3 tries. Raise this if you add memory.
+    # after the restart and failed after 3 tries. Raise this (and the MP limit) if you add
+    # memory.
     mem_limit: 3g
     # On stop, the current tile finishes and the job goes back to the queue. Large models
     # can take about a minute per tile on a NAS CPU, so wait that long before killing it.

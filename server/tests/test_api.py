@@ -123,7 +123,9 @@ def test_chunked_upload_without_length_is_cut_off(make_client, tmp_path):
     assert list((tmp_path / "data" / "uploads").iterdir()) == []
 
 
-def stream_upload(client, headers=(), chunks: int = 64, root_path: str = "") -> tuple[int, int]:
+def stream_upload(
+    client, headers=(), chunks: int = 64, root_path: str = "", path: str | None = None
+) -> tuple[int, int]:
     """POST a 4 MB chunked upload straight into the ASGI app; returns (status, chunks read).
 
     The test client buffers the whole body before calling the app, which would hide
@@ -149,8 +151,8 @@ def stream_upload(client, headers=(), chunks: int = 64, root_path: str = "") -> 
         "http_version": "1.1",
         "method": "POST",
         "scheme": "http",
-        "path": root_path + "/api/jobs",
-        "raw_path": (root_path + "/api/jobs").encode(),
+        "path": path if path is not None else root_path + "/api/jobs",
+        "raw_path": (path if path is not None else root_path + "/api/jobs").encode(),
         "query_string": b"",
         "root_path": root_path,
         "headers": [(b"content-type", b"multipart/form-data; boundary=x"), *headers],
@@ -178,6 +180,10 @@ def test_refused_uploads_are_not_read_at_all(make_client):
 def test_upload_under_a_url_prefix(make_settings, make_client):
     # Behind a reverse proxy path or `uvicorn --root-path`, the gate still applies...
     assert stream_upload(make_client(max_queue=0), root_path="/erivator") == (429, 0)
+    # ...also when the proxy already stripped the prefix: root_path "/a", path "/api/jobs"
+    # (which starts with "/a" but not at a segment boundary) is still the upload route.
+    full = make_client(max_queue=0)
+    assert stream_upload(full, root_path="/a", path="/api/jobs") == (429, 0)
     # ...and a normal upload still gets its queue place handed over.
     with TestClient(create_app(make_settings()), root_path="/erivator") as client:
         response = client.post("/erivator/api/jobs", files={"file": ("a.png", image_bytes())})

@@ -20,8 +20,15 @@ def main() -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    # One process only: the job queue and model cache live in this process.
-    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_level="info")
+    # One process only: the job queue and model cache live in this process. workers=1 is
+    # explicit because uvicorn otherwise reads WEB_CONCURRENCY from the environment.
+    uvicorn.run(
+        create_app(settings),
+        host=settings.host,
+        port=settings.port,
+        workers=1,
+        log_level="info",
+    )
     return 0
 
 

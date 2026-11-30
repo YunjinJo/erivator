@@ -173,6 +173,32 @@ def test_shutdown_puts_the_job_back_in_the_queue(make_settings):
     assert workspace.upload("a").exists()
 
 
+def test_worker_survives_storage_errors(make_settings, monkeypatch):
+    _, store, workspace, runner = setup(make_settings)
+    monkeypatch.setattr(worker, "ERROR_BACKOFF", 0.05)
+    failures = [2]  # the first two progress writes fail, as on a full disk
+    real_set_progress = store.set_progress
+
+    def flaky_set_progress(*args):
+        if failures[0]:
+            failures[0] -= 1
+            raise sqlite3.OperationalError("database or disk is full")
+        return real_set_progress(*args)
+
+    monkeypatch.setattr(store, "set_progress", flaky_set_progress)
+    add_with_upload(store, workspace, make_job("a", 1.0))
+    runner.start()
+    try:
+        deadline = time.monotonic() + 10
+        while store.get("a").status != DONE:
+            assert time.monotonic() < deadline, f"job is {store.get('a').status}"
+            time.sleep(0.02)
+    finally:
+        runner.stop()
+    # It was retried with its input intact, and the failed tries were not counted.
+    assert store.get("a").attempts == 1 and workspace.result(store.get("a")).is_file()
+
+
 def test_model_cache_keeps_one_model_per_worker(make_settings):
     _, _, _, runner = setup(make_settings)  # 1 worker
     general = runner.upscaler("general-x4")

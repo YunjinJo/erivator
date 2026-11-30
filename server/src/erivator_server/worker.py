@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -21,6 +22,8 @@ log = logging.getLogger("erivator_server")
 EXTENSIONS = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}
 _CLEANUP_INTERVAL = 600.0
 _ORPHAN_AGE = 3600.0
+# Seconds a worker waits after an unexpected error (such as a full disk) before retrying.
+ERROR_BACKOFF = 5.0
 
 
 class Workspace:
@@ -142,18 +145,32 @@ class JobRunner:
 
     def _work(self) -> None:
         while not self._stop.is_set():
-            job = self.store.claim_next()
-            if job is None:
-                with self._wake:
-                    self._wake.wait(timeout=2.0)
-                continue
-            self.run(job)
+            job = None
+            try:
+                job = self.store.claim_next()
+                if job is None:
+                    with self._wake:
+                        self._wake.wait(timeout=2.0)
+                    continue
+                self.run(job)
+            except Exception:
+                # Typically storage trouble (a full disk makes SQLite writes fail). Keep the
+                # worker alive, put the job back if the store works again, and retry later.
+                log.exception("worker error; retrying in %.0fs", ERROR_BACKOFF)
+                if job is not None:
+                    try:
+                        self.store.unclaim(job.id)
+                    except Exception:
+                        log.warning("could not put job %s back in the queue yet", job.id)
+                self._stop.wait(ERROR_BACKOFF)
 
     def run(self, job: Job) -> None:
         upload = self.workspace.upload(job.id)
         dest = self.workspace.result(job)
         partial = dest.with_name(dest.name + ".part")
-        shutting_down = False
+        # True once the job's end state is stored (or the job no longer exists). Only then
+        # may its input go; otherwise a requeued job would find its input missing.
+        recorded = False
         with self._jobs_lock:
             self._running.add(job.id)
 
@@ -172,6 +189,7 @@ class JobRunner:
                 self.upscaler(job.model),
                 scale=job.scale,
                 max_output_pixels=self.settings.max_output_pixels,
+                flatten_onto="white" if job.format == "JPEG" else None,
                 progress=progress,
             )
             save_image(
@@ -179,24 +197,29 @@ class JobRunner:
             )
             partial.replace(dest)
         except _ShuttingDown:
-            shutting_down = True
-            self.store.unclaim(job.id)
+            self.store.unclaim(job.id)  # back in the queue; its input stays
         except _Cancelled:
             self.store.finish(job.id, CANCELLED)
+            recorded = True
         except (ImageTooLarge, ValueError, OSError) as e:
             log.info("job %s failed: %s", job.id, e)
             self.store.finish(job.id, FAILED, str(e))
+            recorded = True
+        except sqlite3.Error:
+            raise  # the store itself is failing; _work keeps the input and retries
         except Exception:
             log.exception("job %s failed unexpectedly", job.id)
             self.store.finish(job.id, FAILED, "internal error")
+            recorded = True
         else:
             if self.store.finish(job.id, DONE):
                 log.info("job %s done in %.1fs", job.id, time.perf_counter() - started)
             else:  # deleted while it was running
                 _unlink(dest)
+            recorded = True
         finally:
             _unlink(partial)
-            if not shutting_down:
+            if recorded:
                 _unlink(upload)
             with self._jobs_lock:
                 self._running.discard(job.id)

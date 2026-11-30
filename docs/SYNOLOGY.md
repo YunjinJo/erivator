@@ -6,13 +6,14 @@ Container Manager로 erivator 서버를 띄우는 방법입니다. DSM 버전에
 
 - **DSM 7.2 이상**과 **Container Manager** 패키지(패키지 센터에서 설치)
 - **CPU**: 이미지는 `amd64`(Intel/AMD, 대부분의 Plus 모델)와 `arm64`용이 있습니다. 제어판 → 정보 센터에서 CPU를 확인하세요. Container Manager를 지원하지 않는 모델에서는 실행할 수 없습니다.
-- **메모리**: 기본 모델 `general-x4`는 약 0.5GB, 큰 모델(`photo-x4`, `photo-x2`, `anime-x4`)은 약 1.6GB가 필요합니다. 결과 이미지 자체를 담는 메모리는 이와 별도입니다(4배 확대한 12MP 사진이면 약 0.6GB). 메모리가 2GB인 NAS라면 `general-x4`만 켜 두세요(아래 `ERIVATOR_ENABLED_MODELS`).
+- **메모리**: 기본 모델 `general-x4`는 약 0.5GB, 큰 모델(`photo-x4`, `photo-x2`, `anime-x4`)은 약 1.6GB가 필요합니다. 결과 이미지를 담는 메모리는 이와 별도로 MP당 약 5~6MB가 듭니다(결과 150MP면 약 0.9GB). 메모리가 2GB인 NAS라면 `general-x4`만 켜 두세요(아래 `ERIVATOR_ENABLED_MODELS`).
 
 ### DS925+ 기준 설정
 
 DS925+는 AMD Ryzen V1500B(4코어/8스레드, 2.2GHz)와 4GB 메모리(최대 32GB)를 씁니다. `amd64` 이미지가 쓰입니다. 저장소의 `docker-compose.yml` 기본값은 이 모델에 맞춰 두었습니다.
 
-- `mem_limit: 3g`: 가장 큰 모델도 결과 200MP까지 약 2.2GB면 충분하고, DSM이 쓸 1GB 정도를 남깁니다. 메모리를 늘렸다면 이 값도 올리세요.
+- `mem_limit: 3g`와 `ERIVATOR_MAX_OUTPUT_MP: "150"`: 가장 큰 모델로 150MP 결과를 만들어도 약 2.5GB 안에 들어가고, DSM이 쓸 1GB 정도가 남습니다. `general-x4`만 쓴다면 200MP까지 괜찮습니다. 메모리를 늘렸다면 두 값을 함께 올리세요.
+- 결과 픽셀 수는 모델이 만든 크기 기준입니다. 4배 모델은 `scale`을 2로 줘도 먼저 4배로 만든 뒤 줄이므로, 12MP 사진(4배면 192MP)은 150MP 상한에 걸립니다. 그럴 때는 2배 모델 `photo-x2`를 쓰거나, 상한을 올려야 합니다.
 - `ERIVATOR_WORKERS: "1"`: 한 번에 한 장만 처리합니다. 4GB에서는 두 장을 동시에 처리하면 메모리가 모자랍니다.
 - `ERIVATOR_THREADS: "0"`: ONNX Runtime이 물리 코어 4개를 씁니다. 하이퍼스레드는 DSM과 다른 서비스 몫으로 남습니다.
 - 처리 속도는 아직 DS925+에서 재 보지 않았습니다. 비슷한 급인 Intel N100(4코어)에서는 1MP 사진 한 장에 `general-x4`로 약 34초, `photo-x4`로 약 14분이 걸렸습니다. 설치한 뒤 아래 "NAS에서 속도 재기"로 확인해 주세요.
@@ -60,7 +61,7 @@ sudo docker exec erivator erivator bench --size 512 -m anime-x4 --runs 1
 | `ERIVATOR_DEFAULT_MODEL` | `general-x4` | 요청에 모델이 없을 때 쓰는 모델 |
 | `ERIVATOR_MAX_UPLOAD_MB` | 50 | 업로드 파일 크기 상한 |
 | `ERIVATOR_MAX_INPUT_MP` | 50 | 입력 이미지 픽셀 수 상한(메가픽셀) |
-| `ERIVATOR_MAX_OUTPUT_MP` | 200 | 결과 이미지 픽셀 수 상한(메가픽셀) |
+| `ERIVATOR_MAX_OUTPUT_MP` | 200 (compose는 150) | 결과 이미지 픽셀 수 상한(메가픽셀). 모델이 만든 크기 기준 |
 | `ERIVATOR_MAX_QUEUE` | 20 | 대기 중이거나 처리 중인 작업 수 상한. 넘으면 429 |
 | `ERIVATOR_RESULT_TTL_HOURS` | 24 | 끝난 작업과 결과 파일을 지우기까지의 시간 |
 | `ERIVATOR_PORT` | 8080 | 컨테이너 안에서 서버가 듣는 포트 |

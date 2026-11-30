@@ -142,6 +142,36 @@ def test_pipeline_keeps_mode_and_transparency(nearest_model):
     assert gray.mode == "L" and gray.getpixel((0, 0)) == 90
 
 
+def test_pipeline_result_matches_engine_output(blur_model, rng):
+    # Tiles are pasted into the Pillow image one by one; the result must equal the array.
+    up = Upscaler(blur_model(scale=2))
+    pixels = rng.integers(0, 256, (37, 53, 3), dtype=np.uint8)
+    loaded = load_image(roundtrip(Image.fromarray(pixels)))
+    expected = up.upscale(loaded.pixels, tile=8, tile_pad=1)
+    result = upscale_image(loaded, up, tile=8, tile_pad=1)
+    np.testing.assert_array_equal(np.asarray(result), expected)
+
+
+def test_pipeline_flattens_transparency_in_place(nearest_model):
+    up = Upscaler(nearest_model(scale=2))
+    rgba = Image.new("RGBA", (4, 2), (0, 0, 0, 255))
+    rgba.putpixel((0, 0), (0, 0, 0, 0))
+    rgba.putpixel((1, 0), (0, 0, 0, 128))
+    loaded = load_image(roundtrip(rgba))
+    result = upscale_image(loaded, up, flatten_onto="white")
+    assert result.mode == "RGB" and result.size == (8, 4)
+    assert result.getpixel((0, 0)) == (255, 255, 255)  # transparent -> white
+    assert result.getpixel((7, 3)) == (0, 0, 0)  # opaque stays
+    # Black blended toward white by the (Lanczos-resized) alpha: 255 - alpha everywhere.
+    alpha = np.asarray(loaded.alpha.resize((8, 4), Image.Resampling.LANCZOS)).astype(int)
+    grey = np.asarray(result).astype(int)
+    assert np.abs(grey - (255 - alpha)[:, :, None]).max() <= 1
+
+    gray = Image.new("LA", (2, 1), (0, 0))
+    flat = upscale_image(load_image(roundtrip(gray)), up, flatten_onto="white")
+    assert flat.mode == "L" and flat.getpixel((0, 0)) == 255
+
+
 def test_pipeline_final_scale_and_limit(nearest_model):
     up = Upscaler(nearest_model(scale=2))
     image = load_image(roundtrip(Image.new("RGB", (10, 7))))

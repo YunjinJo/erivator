@@ -197,12 +197,16 @@ async def _reply(scope, receive, send, code: int, detail: str) -> None:
 
 
 def _route_path(scope) -> str:
-    """The path the router matches: ``scope["path"]`` without the ASGI ``root_path``, as
-    when the app is mounted under a prefix or uvicorn runs with ``--root-path``."""
+    """The path the router matches, by Starlette's own rule: ``root_path`` is removed
+    from ``path`` only when it ends at a path segment boundary. So ``/erivator/api/jobs``
+    under ``/erivator`` is ``/api/jobs``, and a proxy that already stripped ``/a`` and
+    sends ``/api/jobs`` with root_path ``/a`` keeps ``/api/jobs``."""
     path, root = scope["path"], scope.get("root_path", "")
-    if root and path.startswith(root):
-        return path[len(root) :] or "/"
-    return path
+    if not root or not path.startswith(root):
+        return path
+    if path == root:
+        return ""
+    return path[len(root) :] if path[len(root)] == "/" else path
 
 
 def _time(value: float | None) -> datetime | None:

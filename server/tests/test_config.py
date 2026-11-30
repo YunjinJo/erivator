@@ -1,5 +1,6 @@
 import pytest
 
+from erivator_server import __main__ as server_main
 from erivator_server.config import Settings
 
 
@@ -27,3 +28,12 @@ def test_bad_numbers_are_refused_at_startup(value):
 def test_at_least_one_worker():
     with pytest.raises(ValueError, match="WORKERS"):
         Settings.from_env({"ERIVATOR_WORKERS": "0"})
+
+
+def test_server_runs_in_one_process(monkeypatch, tmp_path):
+    calls = {}
+    monkeypatch.setenv("ERIVATOR_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("WEB_CONCURRENCY", "4")  # must not turn into several processes
+    monkeypatch.setattr(server_main.uvicorn, "run", lambda app, **kw: calls.update(kw))
+    assert server_main.main() == 0
+    assert calls["workers"] == 1 and calls["port"] == 8080

@@ -100,7 +100,7 @@ class _TileReporter:
 
 def cmd_upscale(args: argparse.Namespace) -> int:
     from .engine import Upscaler
-    from .imageio import format_for, has_alpha, load_image, normalize_format, save_image
+    from .imageio import format_for, load_image, normalize_format, save_image
     from .models import resolve_model
     from .pipeline import upscale_image
 
@@ -137,6 +137,12 @@ def cmd_upscale(args: argparse.Namespace) -> int:
         started = time.perf_counter()
         try:
             image = load_image(source)
+            out_fmt = fmt or format_for(dest)
+            flatten = out_fmt == "JPEG" and image.alpha is not None
+            if flatten:
+                print(
+                    f"warning: {dest.name}: JPEG has no transparency, using white", file=sys.stderr
+                )
             result = upscale_image(
                 image,
                 upscaler,
@@ -144,14 +150,10 @@ def cmd_upscale(args: argparse.Namespace) -> int:
                 tile=args.tile,
                 tile_pad=args.tile_pad,
                 max_output_pixels=max_pixels,
+                flatten_onto="white" if flatten else None,
                 progress=reporter,
             )
             reporter.finish()
-            out_fmt = fmt or format_for(dest)
-            if out_fmt == "JPEG" and has_alpha(result):
-                print(
-                    f"warning: {dest.name}: JPEG has no transparency, using white", file=sys.stderr
-                )
             dest.parent.mkdir(parents=True, exist_ok=True)
             save_image(
                 result, dest, fmt=out_fmt, quality=args.quality, icc_profile=image.icc_profile
