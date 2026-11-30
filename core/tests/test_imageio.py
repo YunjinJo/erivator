@@ -2,7 +2,8 @@ import io
 
 import numpy as np
 import pytest
-from PIL import Image
+from gray_icc import gray_profile
+from PIL import Image, ImageCms
 
 from erivator.engine import Upscaler
 from erivator.imageio import load_image, save_image
@@ -87,6 +88,39 @@ def test_jpeg_output_flattens_transparency_on_white():
     buf = io.BytesIO()
     save_image(gray, buf, fmt="jpeg")
     assert Image.open(buf).getpixel((3, 3)) > 240
+
+
+def _profile_space(image: Image.Image) -> str | None:
+    icc = image.info.get("icc_profile")
+    if not icc:
+        return None
+    return ImageCms.ImageCmsProfile(io.BytesIO(icc)).profile.xcolor_space.strip()
+
+
+def test_webp_converts_grayscale_profile_to_srgb():
+    # A linear (gamma 1.0) gray profile: mid gray 128 is much lighter once encoded as sRGB.
+    gray_icc = gray_profile(gamma=1.0)
+    for mode, color in (("L", 128), ("LA", (128, 100))):
+        buf = io.BytesIO()
+        save_image(Image.new(mode, (4, 4), color), buf, fmt="webp", icc_profile=gray_icc)
+        out = Image.open(buf)
+        assert _profile_space(out) == "RGB"
+        r, g, b = out.getpixel((1, 1))[:3]
+        assert 180 <= r <= 195 and abs(r - g) <= 2 and abs(r - b) <= 2
+        if mode == "LA":
+            assert out.mode == "RGBA" and abs(out.getpixel((1, 1))[3] - 100) <= 2
+
+    # PNG keeps grayscale pixels with their own profile.
+    buf = io.BytesIO()
+    save_image(Image.new("L", (4, 4), 128), buf, fmt="png", icc_profile=gray_icc)
+    assert _profile_space(Image.open(buf)) == "GRAY"
+
+
+def test_webp_drops_an_unreadable_grayscale_profile():
+    buf = io.BytesIO()
+    save_image(Image.new("L", (4, 4), 128), buf, fmt="webp", icc_profile=b"not-a-profile")
+    out = Image.open(buf)
+    assert _profile_space(out) is None and abs(out.getpixel((1, 1))[0] - 128) <= 2
 
 
 def test_save_rejects_impossible_outputs(tmp_path):

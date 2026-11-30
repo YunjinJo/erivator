@@ -1,3 +1,5 @@
+import os
+
 from PIL import Image
 
 from erivator.cli import main
@@ -62,6 +64,24 @@ def test_refuses_batch_where_a_result_replaces_a_later_input(tmp_path, nearest_m
     assert "overwrite input" in capsys.readouterr().err
     assert second.read_bytes() == before
     assert not (tmp_path / "photo_x2_x2.png").exists()
+
+
+def test_refuses_output_that_is_a_hard_link_to_an_input(tmp_path, nearest_model, capsys):
+    model = nearest_model(scale=2)
+    src = make_image(tmp_path / "photo.png")
+    os.link(src, tmp_path / "photo_x2.png")  # the default output name, same file data
+    before = src.read_bytes()
+    assert main(["upscale", str(src), "-m", str(model)]) == 2
+    assert "overwrite input" in capsys.readouterr().err
+    assert src.read_bytes() == before
+
+
+def test_existing_unrelated_output_is_replaced(tmp_path, nearest_model):
+    model = nearest_model(scale=2)
+    src = make_image(tmp_path / "photo.png")
+    old = make_image(tmp_path / "photo_x2.png", color=(1, 2, 3))
+    assert main(["upscale", str(src), "-m", str(model)]) == 0
+    assert Image.open(old).size == (12, 8)
 
 
 def test_refuses_batch_where_results_collide(tmp_path, nearest_model, capsys):

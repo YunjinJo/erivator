@@ -7,13 +7,14 @@ back. EXIF metadata (camera data, GPS position) is not copied to the output.
 
 from __future__ import annotations
 
+import io
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageCms, ImageOps
 
 FORMATS = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
 _WEBP_MAX_SIDE = 16383
@@ -165,10 +166,36 @@ def save_image(
                 f"(this one is {width}x{height}); use PNG or JPEG"
             )
         if image.mode in ("L", "LA"):
-            image = image.convert("RGBA" if image.mode == "LA" else "RGB")
+            image, rgb_profile = _gray_to_rgb(image, icc_profile)
+            params.pop("icc_profile", None)
+            if rgb_profile:
+                params["icc_profile"] = rgb_profile
         params["quality"] = quality
     image.save(dest, format=fmt, **params)
     return fmt
+
+
+def _gray_to_rgb(image: Image.Image, icc_profile: bytes | None) -> tuple[Image.Image, bytes | None]:
+    """Turn an L/LA image into RGB/RGBA for formats without grayscale (WebP).
+
+    A grayscale ICC profile does not describe RGB pixels, so with a profile the pixels are
+    color-converted from it to sRGB and the sRGB profile is returned to embed. A profile
+    that cannot be read is dropped rather than attached to pixels it does not describe.
+    """
+    rgb_mode = "RGBA" if image.mode == "LA" else "RGB"
+    if not icc_profile:
+        return image.convert(rgb_mode), None
+    try:
+        source = ImageCms.ImageCmsProfile(io.BytesIO(icc_profile))
+        if source.profile.xcolor_space.strip() != "GRAY":
+            return image.convert(rgb_mode), None
+        srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
+        rgb = ImageCms.profileToProfile(image.convert("L"), source, srgb, outputMode="RGB")
+    except (ImageCms.PyCMSError, OSError, ValueError):
+        return image.convert(rgb_mode), None
+    if image.mode == "LA":
+        rgb.putalpha(image.getchannel("A"))
+    return rgb, srgb.tobytes()
 
 
 def _flatten(image: Image.Image) -> Image.Image:

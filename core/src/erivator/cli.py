@@ -39,22 +39,47 @@ def _path_key(path: Path) -> str:
     return os.path.normcase(str(path.resolve()))
 
 
+def _file_id(path: Path) -> tuple[int, int] | None:
+    """Device and inode of an existing file, so hard links to the same data compare equal."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if st.st_ino else None
+
+
+def _identities(path: Path) -> list:
+    keys: list = [_path_key(path)]
+    file_id = _file_id(path)
+    if file_id is not None:
+        keys.append(file_id)
+    return keys
+
+
 def _find_conflicts(jobs: list[tuple[Path, Path]]) -> list[str]:
     """Results that would overwrite any input, or each other.
 
     Checked for the whole batch before anything is written, because an earlier result can
-    replace a later input (``photo.png`` then ``photo_x4.png``) before it is read.
+    replace a later input (``photo.png`` then ``photo_x4.png``) before it is read. Paths are
+    compared after resolving, and existing files also by identity, which catches hard links.
     """
-    inputs = {_path_key(source): source for source, _ in jobs}
-    written: dict[str, Path] = {}
+    inputs: dict = {}
+    for source, _ in jobs:
+        for key in _identities(source):
+            inputs[key] = source
+    written: dict = {}
     problems = []
     for source, dest in jobs:
-        key = _path_key(dest)
-        if key in inputs:
-            problems.append(f"{source}: result {dest} would overwrite input {inputs[key]}")
-        elif key in written:
-            problems.append(f"{source}: result {dest} would overwrite the result of {written[key]}")
-        else:
+        keys = _identities(dest)
+        hit = next((inputs[k] for k in keys if k in inputs), None)
+        if hit is not None:
+            problems.append(f"{source}: result {dest} would overwrite input {hit}")
+            continue
+        earlier = next((written[k] for k in keys if k in written), None)
+        if earlier is not None:
+            problems.append(f"{source}: result {dest} would overwrite the result of {earlier}")
+            continue
+        for key in keys:
             written[key] = source
     return problems
 
